@@ -13,4 +13,22 @@
 # both files into the profile, which is created owner-only (0700) by
 # `paths::secure_dirs`. Remove this line as soon as Servo moves to
 # rusqlite 0.41.
-ignore = ["RUSTSEC-2026-0459"]
+#
+# RUSTSEC-2026-0594: versions of `cookie` from 0.11.3 to 0.18.2 drew the nonce
+# of a private cookie from `rand::thread_rng()`, so a process that forked and
+# then sealed private cookies on the forking thread could reuse a nonce with
+# its parent. The 0.18 copy in this lock is already the patched 0.18.3, but
+# `webdriver` 0.54 (the newest release) still pins `cookie ^0.16`, so the
+# 0.16.2 that Servo's embedder traits pull in cannot move. The advisory needs a
+# Unix process that calls `fork()` without `exec()` and adds private cookies on
+# that thread afterwards; this browser never forks, and the advisory lists
+# Windows as unaffected outright. Remove this line when `webdriver` accepts
+# cookie 0.18.
+#
+# Not ignored: the `unic-*` crates (`unic-ucd-ident` and its data-only
+# helpers, RUSTSEC-2025-0075/0080/0081/0098/0100) are unmaintained warnings,
+# and cargo-audit only fails the run on vulnerabilities. They arrive with
+# `urlpattern` ^0.3, which even Servo 0.8.0 still requires; urlpattern 0.4 is
+# the first release built on `icu_properties` instead of `unic-ucd-ident`, so
+# there is nothing to remove short of that Servo/urlpattern move.
+ignore = ["RUSTSEC-2026-0459", "RUSTSEC-2026-0594"]
