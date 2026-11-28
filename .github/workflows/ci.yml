@@ -253,8 +253,17 @@ jobs:
         # asset name carries its version, so it is discovered instead of
         # pinned to a version this file would have to track.
         shell: pwsh
+        # Unauthenticated GitHub API allows 60 requests an hour per address and
+        # the runner's egress address is shared, so this call has already failed
+        # with "API rate limit exceeded" before anything was built.
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: |
-          $release = Invoke-RestMethod -Uri 'https://api.github.com/repos/wingtk/gvsbuild/releases/latest'
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept        = 'application/vnd.github+json'
+          }
+          $release = Invoke-RestMethod -Headers $headers -Uri 'https://api.github.com/repos/wingtk/gvsbuild/releases/latest'
           $asset = $release.assets |
             Where-Object { $_.name -like 'GTK4_Gvsbuild_*_x64.zip' } |
             Select-Object -First 1
