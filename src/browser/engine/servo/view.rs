@@ -100,6 +100,8 @@ impl View {
             muted: Cell::new(false),
             error_page_uri: RefCell::new(None),
             source_view: Cell::new(false),
+            initial_load_done: Cell::new(false),
+            deferred_load: RefCell::new(None),
             hooks: Rc::new(RefCell::new(Hooks::default())),
         });
 
@@ -598,6 +600,10 @@ pub(crate) struct ViewInner {
     error_page_uri: RefCell<Option<String>>,
     /// The next load is a generated source document, not a visit.
     source_view: Cell<bool>,
+    /// The `about:blank` the page was built with has finished loading.
+    initial_load_done: Cell<bool>,
+    /// A URI asked for before that, replayed once the engine accepts it.
+    deferred_load: RefCell<Option<String>>,
     hooks: Rc<RefCell<Hooks>>,
 }
 
@@ -771,6 +777,16 @@ impl ViewInner {
         let Some(webview) = self.webview() else {
             return;
         };
+
+        // The page is built with `about:blank`, and Servo drops a `load()`
+        // made while that first navigation is still pending: the request
+        // would be lost and a tab opened with a URL would stay blank. Hold it
+        // until the initial load reports completion and replay it there.
+        if !self.initial_load_done.get() {
+            *self.deferred_load.borrow_mut() = Some(uri.to_string());
+
+            return;
+        }
 
         match Url::parse(uri) {
             Ok(url) => webview.load(url),
@@ -1087,6 +1103,26 @@ impl WebViewDelegate for Delegate {
         let Some(inner) = self.upgrade() else {
             return;
         };
+
+        // The first completion belongs to the `about:blank` the page was built
+        // with (see `load_uri`), not to a page the user asked for: it is not
+        // reported, and any navigation held while it ran starts here, where
+        // the engine is already listening.
+        if !inner.initial_load_done.get() {
+            if status != LoadStatus::Complete {
+                return;
+            }
+
+            inner.initial_load_done.set(true);
+
+            let deferred = inner.deferred_load.borrow_mut().take();
+
+            if let Some(uri) = deferred {
+                inner.load_uri(&uri);
+            }
+
+            return;
+        }
 
         // Servo reports a load starting and completing, not the redirect and
         // commit stages WebKit has: the seam's four states are collapsed to
