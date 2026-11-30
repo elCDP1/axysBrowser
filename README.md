@@ -2,18 +2,20 @@
 
 [![CI](https://github.com/elCDP1/axysBrowser/actions/workflows/ci.yml/badge.svg)](https://github.com/elCDP1/axysBrowser/actions/workflows/ci.yml)
 ![Rust](https://img.shields.io/badge/rust-1.92%2B-orange)
-![Platform](https://img.shields.io/badge/platform-Linux-blue)
+![Platform](https://img.shields.io/badge/platform-Linux%20%7C%20Windows-blue)
 [![License](https://img.shields.io/badge/license-AXYS%20Attribution%201.0-lightgrey)](LICENSE)
 
-A lightweight, privacy-focused web browser for Linux, written in Rust with
-GTK4 and WebKitGTK 6.
+A lightweight, privacy-focused web browser for Linux and Windows, written in
+Rust with GTK4 — WebKitGTK 6 on Linux, Servo on Windows.
 
-> Status: `1.3.0`. Linux (GTK4 + WebKitGTK 6) is the reference platform; the
-> Windows + Servo port lives on the `windows` branch.
+> Status: `1.3.0`. Linux (GTK4 + WebKitGTK 6) is the reference platform on
+> `main`; the Windows port, the same GTK4 interface on Servo, lives on the
+> `windows` branch.
 
 ## Contents
 
 - [Features](#features)
+- [Platform differences](#platform-differences)
 - [Build](#build)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Project structure](#project-structure)
@@ -61,6 +63,24 @@ GTK4 and WebKitGTK 6.
 - Find in page (Ctrl+F), reopen closed tab (Ctrl+Shift+T)
 - Dark / light theme, English and Spanish UI
 
+## Platform differences
+
+Linux (`main`) is the reference platform — GTK4 + WebKitGTK 6 — and everything
+listed under [Features](#features) applies there.
+
+Windows (the `windows` branch) keeps the same GTK4 interface and runs Servo
+instead. Navigation, tabs, zoom, bookmarks, history, the `axys://` pages, the
+menus, themes and translations work as they do on Linux. What the Servo backend
+cannot provide yet is missing there rather than faked:
+
+- Find in page finds nothing (the backend has no find API), and Print and
+  "Save page as…" (MHTML) report that they are unsupported.
+- Downloads are not wired to the engine, so a transfer cannot start.
+- Site permission requests (notifications, camera, mic, location) are denied,
+  and popups are closed instead of opened.
+- Privacy windows are not isolated, and there is no tracking prevention or
+  cookie policy: the backend has one profile and no policy API.
+
 ## Build
 
 Requirements: Rust **1.92+**, GTK 4.10+ and WebKitGTK 6.0 (2.52+) development files.
@@ -106,6 +126,24 @@ gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || tr
 
 xdg-settings set default-web-browser axysbrowser.desktop
 ```
+
+### Windows
+
+The `windows` branch keeps the GTK4 interface and swaps WebKitGTK for Servo, so
+the toolchain is MSVC plus Servo's native dependencies. Requirements: Rust 1.92+
+with the `x86_64-pc-windows-msvc` target, Visual Studio 2022 Build Tools, CMake,
+NASM (for `aws-lc-sys`), LLVM's `libclang` (for the ANGLE bindings) and the
+gvsbuild GTK4 stack, which CI downloads and unpacks as `C:\gtk`.
+
+```sh
+cargo build --release --locked --target x86_64-pc-windows-msvc
+.github/package-windows.sh --gtk /c/gtk      # Git Bash, after the build
+```
+
+That script stages the executable, the GTK runtime, the gdk-pixbuf loaders, the
+compiled GLib schemas, the Adwaita icon theme and Servo's ANGLE libraries
+(`libEGL.dll`, `libGLESv2.dll`), and refuses to keep the payload unless the
+staged executable starts and opens a responsive window.
 
 ## Keyboard shortcuts
 
@@ -162,7 +200,9 @@ assets/              desktop entry and icon
 
 Settings, bookmarks and history live in `$XDG_CONFIG_HOME/axysbrowser`
 (`~/.config/axysbrowser`); website data in `~/.local/share/axysbrowser`;
-caches in `~/.cache/axysbrowser`.
+caches in `~/.cache/axysbrowser`. On Windows the same files are under
+`%APPDATA%\axysbrowser` (settings, bookmarks, history) and
+`%LOCALAPPDATA%\axysbrowser` (website data, caches).
 
 History bursts are coalesced and written a couple of seconds after a visit,
 then flushed when the app exits normally, so a crash can lose the last two
@@ -183,10 +223,18 @@ xvfb-run -a bash .github/mhtml-smoke.sh  # export a page to MHTML and inspect it
 xvfb-run -a bash .github/history-smoke.sh # a visit reaches history.toml on exit
 ```
 
+On Windows the same formatting, check, Clippy and test commands run against the
+Servo backend (`--target x86_64-pc-windows-msvc`), followed by two steps that
+judge the artifact rather than the tree: `.github/package-windows.sh` builds the
+zip and requires the staged exe to open, and `.github/mem-smoke-windows.sh`
+drives the packaged build's `AXYS_MEM_SMOKE` against a local page, failing
+unless every tab rendered it and the process then ended on its own.
+
 CI runs formatting, build, tests and Clippy on stable and on the declared
-Rust 1.92 MSRV, plus ShellCheck and actionlint. A tag release calls that same
-workflow through `workflow_call`; publishing waits for it and for a check that
-the tag, `Cargo.toml` and this README agree. The uploaded binary gets a
+Rust 1.92 MSRV, plus ShellCheck and actionlint; on `windows` it also runs the
+MSVC job above, which packages the zip and passes that load smoke. A tag release
+calls that same workflow through `workflow_call`; publishing waits for it and for
+a check that the tag, `Cargo.toml` and this README agree. The uploaded binary gets a
 SHA-256 sidecar that is verified before it is attached to the release.
 
 `gui-smoke.sh` opens a local page and passes only when a WebKit web process

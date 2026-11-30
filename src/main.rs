@@ -1,7 +1,9 @@
-//! axysBrowser: a lightweight, privacy-focused web browser for Linux.
+//! axysBrowser: a lightweight, privacy-focused web browser for Linux and
+//! Windows.
 //!
-//! Built with Rust + GTK4 + WebKitGTK 6. The crate is a single binary; the
-//! interesting structure for contributors is:
+//! Built with Rust + GTK4, on WebKitGTK 6 for Linux and on Servo for Windows.
+//! The crate is a single binary; the interesting structure for contributors
+//! is:
 //!
 //! - [`browser`]: engine/session setup, address resolution + search engines,
 //!   tabs model, bookmarks, history and downloads managers.
@@ -11,13 +13,16 @@
 //!   router. They are plain GTK widgets, no web content.
 //! - [`app_state`]: persisted user settings + shared managers (history,
 //!   downloads, bookmarks) and the application CSS provider.
-//! - [`paths`]: XDG data locations. [`theme`]: light/dark stylesheets.
-//!   [`i18n`]: English/Spanish locale helpers (`locales/`).
+//! - [`paths`]: XDG data locations (`%APPDATA%`/`%LOCALAPPDATA%` on Windows).
+//!   [`theme`]: light/dark stylesheets. [`i18n`]: English/Spanish locale
+//!   helpers (`locales/`).
 //!
 //! Privacy model: the normal window uses a persistent `NetworkSession`
 //! (SQLite cookie jar, disk cache); every privacy window gets a fresh
 //! ephemeral session, and history/downloads/bookmarks writes are gated on
-//! `!private_mode` (see [`ui::window`]).
+//! `!private_mode` (see [`ui::window`]). That is the Linux/WebKitGTK model: the
+//! Servo backend has one profile and no session isolation yet
+//! (`docs/porting/windows-servo.md`, §8).
 
 rust_i18n::i18n!("locales", fallback = "en");
 

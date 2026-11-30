@@ -1,6 +1,6 @@
 # Windows + Servo: audit and port plan
 
-Status: **phases 1–4 written; nothing has run on Windows yet.** The shared
+Status: **the Windows port builds, packages and loads pages in CI.** The shared
 interface no longer names an engine: everything outside
 `src/browser/engine/` talks to the seam (`View`, `Session`, `Download`,
 `AuthPrompt`, `BrowserEngine`). Both backends exist — `engine/webkit` for
@@ -8,14 +8,15 @@ Linux/WebKitGTK and `engine/servo` for Windows/Servo — and `Cargo.toml`
 resolves each engine only for its own target, so Linux is unchanged and a
 Windows build no longer pulls WebKitGTK.
 
-The Servo backend has **never been compiled**. This machine has no MSVC, no
-GTK4 for Windows and no CMake/NASM/libclang, and the only place a Servo build
-can be proved is the `windows-2022` runner, which needs a push. Its code was
-written against Servo 0.7's published sources — every signature in it was read
-from the crate, not remembered — but *written* is not *works*; §8 lists what is
-checked and §12 what is still open.
+The Servo backend compiles, starts and renders on the `windows-2022` runner.
+Its code was written against Servo 0.7's published sources — every signature in
+it was read from the crate, not remembered — and CI is what keeps that claim
+true: the packaged executable loads every page the self-test opens, in three
+open/close cycles, in the last-tab phase and in the window-close phase, and the
+process then has to end on its own. §8 lists what is checked and §12 what is
+still open.
 
-Two blockers remain:
+The three things that once blocked the port are settled:
 
 * **Platform modules: done.** `paths.rs` no longer reaches for
   `std::os::unix::fs`: owner-only files go through `restrict`,
@@ -29,12 +30,16 @@ Two blockers remain:
   Windows because it only *reads* `/proc` at runtime. The Windows check
   (`cargo check --locked --target x86_64-pc-windows-msvc`, also with
   `--all-targets`) now compiles the crate with no errors.
-* **GTK4 for MSVC.** The interface is GTK4 on both platforms; a Windows build
-  needs gvsbuild GTK4 import libraries and ~40 DLLs at runtime.
-* **Verification.** The `windows` CI job now exists (§9) and has not run on a
-  runner yet; locally the crate compiles for the Windows target. The rule
-  "green on Linux *and* Windows before a commit" still keeps this work out of a
-  commit.
+* **GTK4 for MSVC: shipped.** The job installs gvsbuild's GTK4, and
+  `package-windows.sh` stages the runtime the binary links against — its DLLs,
+  the gdk-pixbuf loaders, the compiled GLib schemas and the Adwaita icon theme —
+  and starts the staged exe before it accepts the payload, so a missing DLL
+  fails CI instead of the user.
+* **Verification: in place.** The `windows` job runs on every push to
+  `windows` and every PR into it: formatting, `cargo check --all-targets`,
+  clippy with `-D warnings`, the unit tests, a release build, the packaging
+  script and the packaged exe's load smoke. "Green on Linux *and* Windows before
+  a commit" is enforced by CI rather than by hand.
 
 This document is the report required before any engine work starts. It records
 what the repository contains today, how the code splits between shared, Linux
@@ -49,27 +54,26 @@ and what the port costs. Nothing here changes Linux behaviour.
 | Repository | `elCDP1/axysBrowser` |
 | Branch created | `windows` |
 | Base commit | `2e5a63c` — "Release 1.2.6: valid URL ports and reliable findbar callbacks" |
-| Base tag | `v1.2.6` (last tag in the repository) |
-| Tags present | `v1.1.7` … `v1.2.6` |
-| `v1.3.0` tag | **does not exist** |
+| Base tag | `v1.2.6` (the last tag when the branch was created) |
+| Tags present | `v1.1.7` … `v1.3.0` |
+| `v1.3.0` tag | `1441393`, an ancestor of this branch |
 | Crate version at base | `1.2.6` |
 
-There is no `v1.3.0` tag and no commit that claims to be 1.3.0 (`git tag -l`,
-`git log --oneline` and the last eight release commits all top out at 1.2.6).
-Because the request also asks to set 1.3.0 on both branches, **1.3.0 is defined
-here as `2e5a63c` plus the version bump**, which is the only source that exists.
-If a different 1.3.0 is intended, say so and the branch moves to it before
-anything else lands.
+Tag `v1.3.0` exists (`1441393`, `2e5a63c` plus the release work) and is an
+ancestor of `windows`, so the 1.3.0 this branch builds against is the released
+one; the provisional "`2e5a63c` plus a version bump" this report first proposed
+was never needed.
 
 The working tree was clean before the branch was created; no local change of
-yours was overwritten. `main` is untouched apart from the 1.3.0 version edit,
-and nothing has been committed.
+yours was overwritten. Everything described here is committed on `windows`;
+`main` carries the 1.3.0 release and no Servo code.
 
 ## 2. The code today
 
-22,388 lines of Rust across 46 files, one binary, two direct engine
-dependencies: `gtk4 0.11` (feature `v4_10`) and `webkit6 0.6.1` (feature
-`v2_52`). 505 lines mention GTK or WebKit.
+22,388 lines of Rust across 46 files when this audit was written (both numbers
+have grown since), one binary, two direct engine dependencies: `gtk4 0.11`
+(feature `v4_10`) and `webkit6 0.6.1` (feature `v2_52`). 505 lines mention GTK
+or WebKit.
 
 WebKitGTK is reached through a **single module**, `src/browser/engine/`
 (`mod.rs`, the seam, plus `webkit.rs`, 2,687 lines at the move):
@@ -192,7 +196,7 @@ migration starts:
 * **Print**: no engine support. Options are (a) render pages to a bitmap and
   print that, (b) wait for a Servo print API, (c) ship without print on
   Windows until then. This is the one feature that may have to be deferred —
-  it needs your approval, not mine.
+  it needs a decision.
 * **MHTML**: axysBrowser already validates MHTML in `mhtml-smoke.sh`, so the
   serialiser can be built in shared code from the network layer; a real
   implementation, not a stub.
@@ -310,13 +314,10 @@ drawn in phase 4, with two implementations to check it against — and the
 interface files then only change if a second engine proves they must.
 What phase 3 does establish: `browser::engine` is the only module that
 *selects* the engine, so adding a platform is one `cfg` and a backend file in
-one place. What it does not establish yet is type isolation — WebKit types
-still reach the interface in 16 files (`ui/window.rs`, `ui/findbar.rs`,
-`browser/downloads.rs`, `ui/auth.rs`, the session in `app_state.rs`, the
-`/proc` diagnostics), because those files hold a `WebView`, a `NetworkSession`
-or a `Download` directly. Narrowing the seam to the engine's own types is
-part of phase 4, where a second implementation says what the shared shape
-actually has to be.
+one place. Phase 4 then closed the type isolation phase 3 left open: the seam
+carries its own `View`, `Session`, `Download` and `AuthPrompt`, and no
+`webkit6` name remains outside `src/browser/engine/` (§8), so the interface
+compiles unchanged against either backend.
 
 Linux must keep building exactly as it does today: `cargo build` on `main`
 touches none of the new modules.
@@ -493,8 +494,10 @@ the release build. Added on `windows`:
    `cargo check --locked --target x86_64-pc-windows-msvc`, re-emitting compiler
    errors as annotations. It is gated to pushes on `windows` and PRs into
    `windows`, so `main` never waits on it. The crate compiles under the same
-   command on a local Windows machine with that toolchain installed; the job
-   still has to prove it on the runner.
+   command on a local Windows machine with that toolchain installed. The job
+   now does more than type-check: clippy with `-D warnings`, the unit tests, a
+   release build, `package-windows.sh` and the packaged exe's load smoke all run
+   there, green at `8e826ae`.
 2. `windows-servo-poc` job: **done**, `.github/workflows/windows-servo.yml`
    builds the POC and runs its headless self-test. It needs libclang for the
    ANGLE bindings, NASM for `aws-lc-sys`, the ANGLE DLLs beside the binary,
@@ -505,7 +508,8 @@ the release build. Added on `windows`:
 4. A sync check: shared modules must hash identically on `main` and `windows`;
    a divergence fails the job instead of being discovered at port time.
 
-Nothing here exists yet; it lands with the phase that needs it.
+Items 1 and 2 have landed and run on every push to `windows`; items 3 and 4
+are still open.
 
 ## 10. Versioning and synchronisation
 
@@ -523,20 +527,27 @@ Nothing here exists yet; it lands with the phase that needs it.
 
 | Phase | Content | State |
 | --- | --- | --- |
-| 0 | audit, branch `windows`, 1.3.0 version bump | done (uncommitted) |
-| 1 | this report, dependency proposal, POC source | done (uncommitted) |
-| 2 | POC compiled and run on Windows CI; GTK4-on-Windows + Servo texture proven; memory baseline measured | **needs your approval** |
-| 3 | engine facade + `webkit` move, no behaviour change, Linux green | **done, uncommitted** (see §5) |
-| 4 | seam types, then the `servo` backend: navigation, tabs, permissions, popups, zoom, downloads | **written, uncommitted, never compiled** — see §8; find/print/MHTML/downloads are reported as unsupported instead of faked |
-| 5 | the five gaps (find, print, MHTML, DevTools, tracker blocking) | needs a decision each |
-| 6 | Windows CI: smokes, memory, packaging | needs approval |
+| 0 | audit, branch `windows`, 1.3.0 version bump | done |
+| 1 | this report, dependency proposal, POC source | done |
+| 2 | POC compiled and run on Windows CI; GTK4-on-Windows + Servo texture proven; memory baseline measured | **done**; the POC is green and the packaged build reports private-commit figures, but no thresholds are set yet (§9 item 3) |
+| 3 | engine facade + `webkit` move, no behaviour change, Linux green | done (see §5) |
+| 4 | seam types, then the `servo` backend: navigation, tabs, permissions, popups, zoom, downloads | **landed and running on Windows** for navigation, tabs and zoom; permissions, popups and downloads are not wired yet, and find/print/MHTML say so instead of faking it (see §8) |
+| 5 | the five gaps (find, print, MHTML, DevTools, tracker blocking) | open, needs a decision each |
+| 6 | Windows CI: smokes, memory, packaging | packaging and the packaged-exe load smoke **done**; memory thresholds open |
 
 ## 12. Open questions
 
-1. **1.3.0 definition** — is `2e5a63c` + version bump the intended 1.3.0?
-2. **Print** — defer on Windows, or accept a bitmap-based print?
-3. **GTK4 DLL bundling** — is shipping ~40 GTK DLLs next to `axysbrowser.exe`
-   acceptable, or is a single-file installer required?
-4. **GPU path** — start with CPU texture upload (simple, matches the existing
-   cairo decision) and optimise later, or build the GL-sharing path first?
-5. **DevTools** — is "page source + JS console" an acceptable Windows scope?
+1. **Print** — defer on Windows, or accept a bitmap-based print?
+2. **DevTools** — is "page source + JS console" an acceptable Windows scope?
+3. **Tracker blocking** — Servo has no ITP equivalent, so keeping the feature
+   means an in-house list applied at `request_navigation`/`load_web_resource`,
+   and that needs its own design.
+4. **Memory thresholds** — `mem-smoke-windows.sh` prints private commit but
+   judges nothing, because no ceiling has been justified for this backend yet.
+5. **The blocking DLL at shutdown** — the exit path skips the detach
+   notification that hangs (§8) instead of naming the module behind it.
+
+Settled since this report was written: the 1.3.0 definition (tag `v1.3.0`, an
+ancestor of this branch), GTK4 DLL bundling (the zip ships the runtime and CI
+starts the staged exe), and the GPU path (the picture bridge is a CPU copy, and
+`set_hardware_acceleration` only records the setting).
