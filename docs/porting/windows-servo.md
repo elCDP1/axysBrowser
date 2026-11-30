@@ -467,6 +467,20 @@ Details worth keeping:
 * **`Deref<gtk::Widget>`.** `View` derefs to its `gtk::Picture`, which is what
   lets `ui/window.rs` keep its `add_named`, `add_controller` and
   `connect_destroy` calls unchanged.
+* **Shutdown ends with `TerminateProcess`.** `exit_after_shutdown` in
+  `src/main.rs` ends a Windows build by terminating the process instead of
+  letting `std::process::exit` reach `ExitProcess`. Measured on the packaged
+  build: the window closed, the shutdown hook flushed state, `app::run`
+  returned `ExitCode(0)`, and the process then stayed alive for over a minute
+  with two threads waiting (0 % CPU, 19 modules loaded). Every step of our own
+  shutdown had already run, so the block sits in the DLL detach notifications
+  `ExitProcess` hands out, inside one of the engine's teardown paths.
+  Terminating skips those notifications, which is safe here because nothing of
+  ours is left to write, but it is a workaround: **the module that blocks is
+  still unidentified**. Naming it needs a stack of the stuck process (a dump,
+  or `WaitChainTraversal`), so this stays until someone can do that.
+  `.github/mem-smoke-windows.sh` fails a build that has not exited within 30 s
+  of `MEM_SMOKE_DONE`, so a regression in this exit path fails CI.
 
 ## 9. CI plan
 
