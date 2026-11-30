@@ -343,3 +343,14 @@ jobs:
         shell: bash
         timeout-minutes: 30
         run: bash .github/package-windows.sh --gtk /c/gtk
+
+      # Opening a window is not loading a page. The packaged build shipped once
+      # with a Servo backend that dropped every navigation while the builder's
+      # `about:blank` was still pending: the window opened, no test failed, and
+      # every tab with an address came out blank. This step runs that same
+      # staged exe's `AXYS_MEM_SMOKE` self-test against a local page (no
+      # internet) and fails unless every tab it opens really rendered it.
+      - name: Load smoke (packaged exe, Servo backend)
+        shell: bash
+        timeout-minutes: 20
+        run: bash .github/mem-smoke-windows.sh
