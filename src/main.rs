@@ -34,7 +34,35 @@ mod ui;
 fn main() {
     paths::secure_dirs();
 
-    std::process::exit(i32::from(app::run()));
+    let code = i32::from(app::run());
+
+    exit_after_shutdown(code);
+}
+
+/// Ends the process once the interface has shut down.
+///
+/// `std::process::exit` ends in `ExitProcess` on Windows, and that call sends
+/// every loaded DLL a detach notification before the process goes away. One of
+/// the engine's teardown paths blocks in that notification: measured on the
+/// packaged build, the window had closed, the shutdown hook had flushed
+/// history, `app::run` had returned, and the process was still there with two
+/// waiting threads and no CPU, so a browser that had quit looked like it had
+/// not. Terminating the process skips those notifications. Nothing of ours is
+/// left to write at this point — the application has already shut down, which
+/// is what flushed the deferred state.
+fn exit_after_shutdown(code: i32) -> ! {
+    #[cfg(windows)]
+    unsafe {
+        // SAFETY: `GetCurrentProcess` is a pseudo-handle that is always valid,
+        // and this asks it to end with the code `main` computed. It does not
+        // return on success; if it fails, the ordinary exit below still runs.
+        windows_sys::Win32::System::Threading::TerminateProcess(
+            windows_sys::Win32::System::Threading::GetCurrentProcess(),
+            code as u32,
+        );
+    }
+
+    std::process::exit(code)
 }
 
 #[cfg(test)]

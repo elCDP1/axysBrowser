@@ -14,11 +14,12 @@
 # renders in this process on this target, so the Linux `.github/mem-smoke.sh`
 # PSS and WebKit-process thresholds do not apply.
 #
-# The self-test finishes by quitting the application, and a Windows build can
-# outlive that (docs/porting/windows-servo.md tracks the open shutdown issue),
-# so the script waits for the reported `MEM_SMOKE_DONE` line and then ends the
-# browser itself instead of waiting on the process. Run it after
-# `.github/package-windows.sh`, from Git Bash on Windows.
+# The self-test finishes by quitting the application, so the run also has to
+# END: the last line is followed by `app::run` returning, and a packaged build
+# once hung there, waiting in the DLL teardown that follows `std::process::exit`
+# (see `exit_after_shutdown` in src/main.rs). A build that survives its own
+# quit fails this step. Run it after `.github/package-windows.sh`, from Git Bash
+# on Windows.
 set -uo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
@@ -123,6 +124,25 @@ if ! grep -aq "MEM_SMOKE_DONE" "$LOG"; then
     tail -n 20 "$SERVER_LOG"
     exit 1
 fi
+
+# Quitting has to end the process, not just stop reporting: the browser used
+# to stay alive after its window closed, and a shell that kills it afterwards
+# would hide exactly that from this gate.
+ENDED=""
+for _ in $(seq 1 30); do
+    if ! kill -0 "$BROWSER_PID" 2>/dev/null; then
+        ENDED=1
+        break
+    fi
+    sleep 1
+done
+
+if [ -z "$ENDED" ]; then
+    echo "the browser did not exit after MEM_SMOKE_DONE"
+    exit 1
+fi
+
+echo "browser exited on its own"
 
 python - "$LOG" <<'PY'
 import re
