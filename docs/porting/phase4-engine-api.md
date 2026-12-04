@@ -36,10 +36,9 @@ unsupported. The contract it was built against:
 
 1. Linux behaviour does not change. Every step below is a signature change
    plus a delegation, and the existing test suite must stay green.
-2. No engine type appears in any signature outside `browser/engine`. This now
-   holds: no file outside `browser/engine` names `webkit6`. The CI check that
-   was meant to keep it that way (step 8) was never wired in, so it holds by
-   inspection, not by enforcement.
+2. No engine type appears in any signature outside `browser/engine`. This
+   holds, and the `lint` job enforces it: a step fails the build when
+   `webkit6` appears outside `src/browser/engine/` (step 8).
 3. A capability a backend does not have is **reported, never faked**. The
    shipped seam does it per call (`Err(Unsupported)` for print and MHTML, an
    empty `FindOutcome` for find) instead of through the drafted `Capabilities`
@@ -373,8 +372,8 @@ exists.
 
 ## 5. Migration order (one green commit each)
 
-Kept as the record of the migration. Every step is in the tree except the CI
-guard in step 8, which was never wired in.
+Kept as the record of the migration. Every step is in the tree, the CI guard
+in step 8 included.
 
 Steps 1–3 are a single commit with three reviewable slices: rustc will not let
 an unused seam type exist alongside `-D warnings`, so the types and their first
@@ -408,10 +407,12 @@ call sites have to arrive together.
 6. **`browser/downloads.rs`**: `Session::on_download` + `engine::Download`.
 7. **`app_state.rs`**: session creation, cookie storage, ITP toggle, clear-data.
    Plus `ui/{memsmoke,historysmoke,mhtmlsmoke}` swapped to `View`/`WeakView`.
-8. **Close the door.** `webkit6` must not appear outside `browser/engine`.
-   The invariant holds today, but the CI step that would fail the build on a
-   regression was never wired into `ci.yml`, so nothing enforces it:
-   `! grep -rn --include=*.rs webkit6 src | grep -v '^src/browser/engine/'`.
+8. **Close the door.** `webkit6` must not appear outside `browser/engine`, and
+   the `lint` job in `ci.yml` enforces it with a step named *No engine types
+   outside the seam*. It fails, printing the offending lines, when
+   `grep -rn --include=*.rs webkit6 src | grep -v '^src/browser/engine/'`
+   returns anything. Extend the same guard if a second backend's crate name
+   could reach the interface.
 
 At every step: the unit suite is the Linux regression net, and the smokes in
 CI (`gui-smoke`, `mem-smoke`, `mhtml-smoke`, `history-smoke`, `rest-smoke`)

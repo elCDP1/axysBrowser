@@ -109,6 +109,22 @@ jobs:
           "$RUNNER_TEMP/actionlint" -color .github/workflows/*.yml
           shellcheck -S warning .github/*.sh
 
+      # The engine seam only holds while nothing outside `src/browser/engine`
+      # names the WebKit crate; this is step 8 of
+      # docs/porting/phase4-engine-api.md, and it is what keeps a later change
+      # from reaching for `webkit6` again in the interface.
+      - name: No engine types outside the seam
+        run: |
+          set -euo pipefail
+
+          leaked=$(grep -rn --include=*.rs webkit6 src | grep -v '^src/browser/engine/' || true)
+
+          if [ -n "$leaked" ]; then
+            echo "::error::webkit6 appears outside src/browser/engine/: the interface must reach the engine only through browser::engine (docs/porting/phase4-engine-api.md, step 8)."
+            echo "$leaked"
+            exit 1
+          fi
+
   gui-smoke:
     runs-on: ubuntu-24.04
     # The dependency install can consume most of a 30-minute window on a slow
