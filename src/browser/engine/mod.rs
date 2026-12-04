@@ -6,11 +6,10 @@
 //! spread across the interface.
 //!
 //! It is a facade, not yet an abstraction: the re-exported types are the
-//! backend's own, so a handful of interface files still name WebKit types
-//! (`ui/window.rs`, `ui/findbar.rs`, `browser/downloads.rs`, `ui/auth.rs`, the
-//! session in `app_state.rs`). Replacing those with the seam's own types is
-//! part of phase 4, when the Servo backend shows what the shared shape has to
-//! be; a trait guessed against one implementation would only be rewritten.
+//! backend's own, and no file outside this module names WebKit
+//! (`grep -rn webkit6 src | grep -v '^src/browser/engine/'` is empty). A trait
+//! both engines satisfy would be written against two implementations rather
+//! than guessed against one.
 //!
 //! A backend is one module per platform, selected at compile time:
 //!
@@ -31,8 +30,8 @@
 //! * the view and session types the interface stores and renders, plus the
 //!   `AuthenticateHandler` it hands to `wire_view`;
 //! * `apply_cookie_policy` and `web_cache_dir`;
-//! * the engine-neutral types in [`types`], of which [`ViewConfig`] is the
-//!   first to be shared (it replaces the two configuration booleans).
+//! * the engine-neutral types in [`types`]: `ViewConfig`, `AuthPrompt`,
+//!   `Credentials`, `LoadState`, `FindRequest`, `FindOutcome` and `MenuItem`.
 //!
 //! Platform facts that are not engine facts stay in the backend that owns
 //! them: the `/proc` and cgroup memory policy is Linux's, so it lives in

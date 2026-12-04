@@ -1,24 +1,26 @@
 # Phase 4: the engine seam API
 
-Status: **steps 1–3 landed** (over WebKit, no behaviour change):
-`View`, `WeakView`, `Session` and `ViewConfig` exist, `Session` is built once
-per window and is the only thing that creates pages, and `View` now derefs to
-`gtk::Widget`, not to the engine's view.
+Status: **landed on both backends**, with the memory gate still open.
 
-The whole page surface moved with step 3, ahead of the plan's order, because
-the flip is what makes the rest possible: navigation, zoom, source, print,
-MHTML export, find (`find`/`find_stop`), the settings that change live, and
-the signals as `on_load`, `on_uri_changed`, `on_title_changed`,
-`on_loading_changed`, `on_context_menu` (handlers live with the page).
+Steps 1–7 are in the tree. `View`, `WeakView`, `Session` and `ViewConfig`
+exist, `Session` is built once per window and is the only thing that creates
+pages, `View` derefs to `gtk::Widget`, and the whole page surface reaches the
+engine through the seam: navigation, zoom, source, print, MHTML export, find
+(`find`/`find_stop`), the settings that change live, and the signals as
+`on_load`, `on_uri_changed`, `on_title_changed`, `on_loading_changed`,
+`on_context_menu` (handlers live with the page). `Session` creates pages and
+owns cookies, ITP, site data and its download stream; `Download` is the
+neutral transfer handle the download manager tracks; `AuthPrompt`/`Credentials`
+carry an authentication request and its single answer; `AuthenticateHandler`
+is `Rc<dyn Fn(&View, AuthPrompt)>`.
 
-Steps 5–7 landed too: `Session` creates pages and owns cookies, ITP, site
-data and its download stream; `Download` is the neutral transfer handle the
-download manager tracks; `AuthPrompt`/`Credentials` carry an authentication
-request and its single answer; `AuthenticateHandler` is
-`Rc<dyn Fn(&View, AuthPrompt)>`. **No file outside `src/browser/engine/`
-names the engine** — `grep -rn webkit6 src | grep -v engine/` is empty. What
-remains is the Servo backend itself (§8), which now has a closed contract to
-implement:
+**No file outside `src/browser/engine/` names the engine** —
+`grep -rn webkit6 src | grep -v engine/` is empty — and both backends compile
+and run: WebKitGTK on Linux, Servo on Windows (§8.1). The plan below is kept
+as the record of how the seam was reached, and §8.1 records where the real API
+disagreed with it. What is still missing is the Servo memory gate (§8.1,
+step 7) and the five capabilities in §4, which the backend reports as
+unsupported. The contract it was built against:
 
 | Seam item | What the Servo backend must do |
 | --- | --- |
@@ -33,13 +35,16 @@ implement:
 ## 0. Rules
 
 1. Linux behaviour does not change. Every step below is a signature change
-   plus a delegation, and the 286 existing tests must stay green.
-2. No engine type appears in any signature outside `browser/engine`. Today
-   16 files name `webkit6`; the target is `browser/engine` and nothing else,
-   which a CI check enforces (step 8).
-3. A capability a backend does not have is **reported, never faked**
-   (`Capabilities`, `Unsupported`). The interface disables the action instead
-   of offering a button that silently does nothing.
+   plus a delegation, and the existing test suite must stay green.
+2. No engine type appears in any signature outside `browser/engine`. This now
+   holds: no file outside `browser/engine` names `webkit6`. The CI check that
+   was meant to keep it that way (step 8) was never wired in, so it holds by
+   inspection, not by enforcement.
+3. A capability a backend does not have is **reported, never faked**. The
+   shipped seam does it per call (`Err(Unsupported)` for print and MHTML, an
+   empty `FindOutcome` for find) instead of through the drafted `Capabilities`
+   table, and the action is disabled rather than offered as a button that
+   silently does nothing.
 4. Each step is its own green commit: `fmt`, `build --locked`, `test`,
    `clippy -D warnings`, `doc`.
 
@@ -60,13 +65,19 @@ implement:
 | `browser/bookmarks.rs`, `ui/bookmarks.rs`, `internal/pages/bookmarks.rs` | `webkit6::gdk` — that is GDK, re-exported by WebKitGTK | `gtk::gdk` (step 0) |
 | `app.rs` | `engine::running_under_wsl` | `platform::linux::running_under_wsl` (step 0) |
 
-Two exports in the current facade are not engine facts and move out in step 0:
-`log_safe_uri` is string redaction and `running_under_wsl` is a platform probe.
+Two exports the facade used to carry were not engine facts and moved out in
+step 0: `log_safe_uri` is string redaction and `running_under_wsl` is a
+platform probe.
 
 ## 2. The seam types
 
 Signature level only; no bodies. `gtk` here means `gtk4`, which both platforms
-already link.
+already link. This is the draft the seam was built from, not a transcript of
+the shipped tree: §8.1 lists where the real API disagreed — the authentication
+type shipped as `AuthPrompt`, `Capabilities` was dropped, and `Session` grew
+the narrower `persist_cookies` / `apply_cookie_policy` / `set_itp` /
+`clear_cookies` / `clear_site_data` / `on_download_started` surface instead of
+`save_cookies_to`, `set_tracking_prevention`, `clear_data` and `on_download`.
 
 ```rust
 /// A live page. Cloneable handle; the widget the interface puts in its stack.
@@ -306,17 +317,17 @@ Three things the first draft missed and now belong to the contract:
    cross-tab leak. `window.rs` keeps calling `find_stop` through the existing
    close path.
 
-### 2.2 Transitional `Deref`
+### 2.2 Transitional `Deref` (history)
 
-The `Deref` below is the destination. While the migration walks the interface
-file by file, the backend's `View` derefs to `webkit6::WebView` instead, which
-is why `Tab`, the toolbar, the navigation watchdog, the shortcut context and
-the window's active-view slots could switch type with no behaviour change and
-no rewritten logic. Four call sites still need the engine view explicitly
-(`settings()` twice, `add_named`, `PrintOperation`) and go through a
-`pub(crate) View::webkit()` that exists only for this: each of them is step 3
-work. When the last one is gone, the `Deref` flips to `gtk::Widget` and the CI
-guard in step 8 can pass.
+The `Deref` is the destination, reached during the migration. While the
+interface was being walked file by file, the backend's `View` derefed to
+`webkit6::WebView`, which is how `Tab`, the toolbar, the navigation watchdog,
+the shortcut context and the window's active-view slots switched type with no
+behaviour change and no rewritten logic. Four call sites (`settings()` twice,
+`add_named`, `PrintOperation`) needed the engine view explicitly through a
+`pub(crate) View::webkit()`; that method now lives inside
+`engine/webkit/view.rs` and is used only there. The `Deref` is `gtk::Widget`,
+over a `gtk::Picture` on Servo.
 
 ### What stays out of the seam
 
@@ -329,10 +340,10 @@ guard in step 8 can pass.
 ## 3. Ownership and lifetimes
 
 * `View` is a cloneable handle, not a `glib::Object`. Every
-  `glib::WeakRef<WebView>` in the interface (`last_web_view` in `ui/window.rs`,
-  `memsmoke`) becomes `WeakView`. `Deref<Target = gtk::Widget>` keeps GTK calls
-  (`.is_mapped()`, `.set_hexpand()`, `.add_controller()`) reading exactly as
-  they do today.
+  `glib::WeakRef<WebView>` the interface used to hold (`last_web_view` in
+  `ui/window.rs`, `memsmoke`) is a `WeakView`. `Deref<Target = gtk::Widget>`
+  keeps GTK calls (`.is_mapped()`, `.set_hexpand()`, `.add_controller()`)
+  reading exactly as they did.
 * The widget identity has to be preserved: for WebKit the `View` *is* the
   `WebView`; for Servo the view word wraps the page container. The stack, the
   tab container and the find bar must receive the same widget either way.
@@ -345,7 +356,7 @@ guard in step 8 can pass.
 
 ## 4. Capabilities: the five gaps, honestly
 
-| Feature | WebKit | Servo 0.7 | Seam |
+| Feature | WebKit | Servo 0.7 | Seam, as drafted |
 | --- | --- | --- | --- |
 | Print | `PrintOperation` | none | `capabilities.print`, `View::print -> Unsupported` |
 | MHTML | `save_to_file(Mhtml)` | none | `capabilities.save_mhtml`; phase 5 builds a serialiser in shared code |
@@ -356,8 +367,14 @@ guard in step 8 can pass.
 The menu already has Print…, Save page as…, Developer tools and the tracker
 toggle; with this shape each entry is disabled when the running backend reports
 `false`, instead of opening a dialog that cannot work. Linux keeps all five.
+The seam that shipped reports each gap per call rather than through a
+`Capabilities` struct (§8.1); the table above is the gap list, not an API that
+exists.
 
 ## 5. Migration order (one green commit each)
+
+Kept as the record of the migration. Every step is in the tree except the CI
+guard in step 8, which was never wired in.
 
 Steps 1–3 are a single commit with three reviewable slices: rustc will not let
 an unused seam type exist alongside `-D warnings`, so the types and their first
@@ -391,26 +408,30 @@ call sites have to arrive together.
 6. **`browser/downloads.rs`**: `Session::on_download` + `engine::Download`.
 7. **`app_state.rs`**: session creation, cookie storage, ITP toggle, clear-data.
    Plus `ui/{memsmoke,historysmoke,mhtmlsmoke}` swapped to `View`/`WeakView`.
-8. **Close the door.** `webkit6` must not appear outside `browser/engine`; a CI
-   step fails the build if it does:
+8. **Close the door.** `webkit6` must not appear outside `browser/engine`.
+   The invariant holds today, but the CI step that would fail the build on a
+   regression was never wired into `ci.yml`, so nothing enforces it:
    `! grep -rn --include=*.rs webkit6 src | grep -v '^src/browser/engine/'`.
 
-At every step: the 286 tests are the Linux regression net, and the smokes in
+At every step: the unit suite is the Linux regression net, and the smokes in
 CI (`gui-smoke`, `mem-smoke`, `mhtml-smoke`, `history-smoke`, `rest-smoke`)
 cover the behaviour unit tests cannot.
 
 ## 6. Tests the seam makes possible
 
 * **A fake backend** (`#[cfg(test)] engine::testing::Fake`) implementing `View`
-  and `Session` with no engine at all: the tab/state logic in `ui/` becomes
-  testable headlessly, on both platforms, without a display or a GPU. That is
-  the only way Windows UI logic gets tested in CI.
+  and `Session` with no engine at all: the tab/state logic in `ui/` would
+  become testable headlessly, on both platforms, without a display or a GPU.
+  It was not built — no `engine::testing` module exists — so UI logic has no
+  headless tests on either platform today.
 * **Pure mapping tests**: `LoadState` → toolbar flags, capability gating
   (Print/Save must be disabled *before* a dialog opens), `FindOutcome`
   formatting for the find bar, `WeakView::upgrade()` after `close()`.
-* **Windows seam smoke** (`--self-test`): the proven POC path — software
-  rendering context, load a `data:` page, read a value back through `eval`,
-  assert pixels. Runs on `windows-2022` with no display.
+* **Windows smoke**: the POC's `--self-test` proved the seam could be reached
+  (software rendering context, a `data:` page, a value read back through
+  `eval`). CI now goes further and runs the **packaged** executable:
+  `.github/mem-smoke-windows.sh` opens pages that set their own title from
+  script, so a blank view fails, and requires the process to quit by itself.
 
 ## 7. Risks
 
@@ -447,9 +468,15 @@ In order, each behind the seam so the interface never changes again:
 
 ### 8.1 What was built
 
-Steps 1–6 are written (`engine/servo.rs`, `servo/{view,session,download}.rs`),
-against the published 0.7 sources rather than from memory. Step 7 is not: it
-needs the Windows platform module, and `ui/memprobe.rs` still reads `/proc`.
+Steps 1–6 are in the tree and running (`engine/servo.rs`,
+`servo/{view,session,download}.rs`), written against the published 0.7
+sources rather than from memory. Step 7 is partial: `ui/memprobe.rs` now has a
+`#[cfg(windows)]` module (Toolhelp for the process table,
+`GetProcessMemoryInfo` for each working set), so the smoke reports figures on
+Windows, but only `WorkingSetSize` is read. The private-commit number
+(`PROCESS_MEMORY_COUNTERS_EX`) and the thresholds that would gate on it are
+still open; that is why `mem-smoke-windows.sh` judges that tabs close and the
+process exits, not that memory is retained.
 
 Four places where the plan and the real API disagreed, and what was done:
 

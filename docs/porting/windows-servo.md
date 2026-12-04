@@ -336,8 +336,14 @@ Linux measures PSS from `/proc`; Windows has no PSS. The equivalents:
   DMA-BUF accounting.
 
 The existing self-test hooks (`AXYS_MEM_SMOKE`) and the tab lifecycle checks
-are kept; the Windows variants get their own probe module so the Linux ones
-stay byte-for-byte as they are. The schedule from `rest-smoke.sh`
+are kept. The Windows probe is a `#[cfg(windows)]` module inside
+`ui/memprobe.rs`, not a separate file: the Linux `/proc` path is compiled out
+entirely, and the Windows one walks the process table with Toolhelp and reads
+each working set with `GetProcessMemoryInfo`. What it reports today is the
+working set only — the private-commit figure from
+`PROCESS_MEMORY_COUNTERS_EX` is not read yet — so
+`.github/mem-smoke-windows.sh` gates that the tabs close and the packaged
+process exits, not what the tabs retain. The schedule from `rest-smoke.sh`
 (idle / 1 / 5 / 10 / 20 tabs, repeated open-close, long navigation, window
 close) is reused with Windows thresholds, which have to be measured before
 they are written down.
