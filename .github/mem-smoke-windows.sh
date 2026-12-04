@@ -7,12 +7,14 @@
 # folder on PATH and GDK_PIXBUF_MODULEDIR pointing at the staged loaders — so a
 # payload that only works in the loose build tree fails here.
 #
-# Only the load facts are judged: every page the self-test opens must have
-# REALLY loaded (the page sets its title to a marker from script, so a blank
-# view cannot pass), in each open/close cycle and in the last-tab and
-# window-close phases. The memory figures are printed but not judged: Servo
-# renders in this process on this target, so the Linux `.github/mem-smoke.sh`
-# PSS and WebKit-process thresholds do not apply.
+# Two things are judged. Load: every page the self-test opens must have REALLY
+# loaded (the page sets its title to a marker from script, so a blank view
+# cannot pass), in each open/close cycle and in the last-tab and window-close
+# phases. Retention: Servo renders in this process, so the self-test's figure
+# is private commit (`PrivateUsage`) for the whole browser — memory nobody else
+# can reclaim. Closing the tabs must give back most of what their pages
+# committed, judged as a ratio of the measured growth (never an absolute size),
+# the same way the Linux script judges PSS.
 #
 # The self-test finishes by quitting the application, so the run also has to
 # END: the last line is followed by `app::run` returning, and a packaged build
@@ -148,6 +150,16 @@ python - "$LOG" <<'PY'
 import re
 import sys
 
+# Measured on the packaged build, three runs (docs/porting/windows-servo.md,
+# section 6): four loaded pages commit 313688-340488 KiB more than the idle
+# browser, and closing them leaves 1-10% of that behind (one cycle gave back
+# more than the tabs had added). The floor sits at roughly a fifth of the
+# measured growth, so a page that stops allocating fails, while the ceiling
+# leaves 2.5x headroom over the worst measured residue. Re-measure before
+# changing either number.
+MIN_GROWTH_KB = 65536
+MAX_RESIDUE_PERCENT = 25
+
 lines = [l for l in open(sys.argv[1], errors="replace") if "MEM_SMOKE_" in l]
 
 
@@ -163,13 +175,53 @@ problems = [l.strip() for l in lines if "MEM_SMOKE_ERROR" in l]
 if len(cycles) < 3:
     problems.append(f"expected at least 3 open/close cycles, got {len(cycles)}")
 
-# The one fact this smoke exists for: the backend served the local page and the
-# document ran. Everything else the self-test reports stays a printed number.
 for c in cycles:
-    print(f"cycle {c['cycle']}: {c['loaded']}/{c['opened']} pages loaded")
+    n = c["cycle"]
+
+    print(f"cycle {n}: {c['loaded']}/{c['opened']} pages loaded")
 
     if c["loaded"] != c["opened"]:
-        problems.append(f"cycle {c['cycle']}: only {c['loaded']}/{c['opened']} pages loaded")
+        problems.append(f"cycle {n}: only {c['loaded']}/{c['opened']} pages loaded")
+        continue
+
+    # 0 KiB is a refused `GetProcessMemoryInfo`, not an empty browser: a fake
+    # zero would turn the ratio into nonsense in either direction.
+    if min(c["base_kb"], c["peak_kb"], c["after_kb"]) <= 0:
+        problems.append(
+            f"cycle {n}: private commit could not be read (base {c['base_kb']}, "
+            f"peak {c['peak_kb']}, after {c['after_kb']} KiB)"
+        )
+        continue
+
+    grown = c["peak_kb"] - c["base_kb"]
+    residue = c["after_kb"] - c["base_kb"]
+
+    print(
+        f"cycle {n}: private commit {c['base_kb']} -> {c['peak_kb']} -> {c['after_kb']} KiB, "
+        f"grew {grown} KiB, residue {residue} KiB"
+    )
+
+    # A page that never allocated would make the ratio meaningless, so the
+    # growth has to be real before the residue is worth judging.
+    if grown < MIN_GROWTH_KB:
+        problems.append(
+            f"cycle {n}: private commit grew only {grown} KiB for {c['opened']} loaded pages "
+            f"(expected at least {MIN_GROWTH_KB} KiB)"
+        )
+        continue
+
+    if residue > 0:
+        print(f"cycle {n}: residue is {100 * residue / grown:.0f}% of the growth")
+    else:
+        print(f"cycle {n}: the pages' memory was given back completely")
+
+    # Cycle 1 pays one-off costs (loaders, caches, allocator arenas), so only
+    # the repeated cycles are held to the residue ceiling.
+    if n >= 2 and residue * 100 > grown * MAX_RESIDUE_PERCENT:
+        problems.append(
+            f"cycle {n}: residue {residue} KiB is {100 * residue / grown:.0f}% of the "
+            f"{grown} KiB the pages added (limit {MAX_RESIDUE_PERCENT}%)"
+        )
 
 if len(last) != 1 or last[0]["loaded"] != 1:
     problems.append("last tab: the page did not load after navigating to it")

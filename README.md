@@ -228,7 +228,8 @@ Servo backend (`--target x86_64-pc-windows-msvc`), followed by two steps that
 judge the artifact rather than the tree: `.github/package-windows.sh` builds the
 zip and requires the staged exe to open, and `.github/mem-smoke-windows.sh`
 drives the packaged build's `AXYS_MEM_SMOKE` against a local page, failing
-unless every tab rendered it and the process then ended on its own.
+unless every tab rendered it, closing the tabs gives back most of the private
+commit their pages added, and the process then ended on its own.
 
 CI runs formatting, build, tests and Clippy on stable and on the declared
 Rust 1.92 MSRV, plus ShellCheck and actionlint; on `windows` it also runs the

@@ -6,8 +6,11 @@
 //! walks `/proc` (PSS from `smaps_rollup` is preferred because WebKit's
 //! processes share a lot of memory and RSS would count it once per process;
 //! when `smaps_rollup` is unreadable the resident size from `status` stands
-//! in), Windows asks the kernel for each process's working set. Both sum the
-//! main process plus every descendant, sandbox helpers included.
+//! in), Windows asks the kernel for each process's private commit
+//! (`PrivateUsage`), the memory it holds and nobody else can reclaim. Working
+//! sets would count shared pages once per process, and Servo renders in this
+//! process, so private commit is also the number the memory smoke gates on.
+//! Both sum the main process plus every descendant, sandbox helpers included.
 
 use std::collections::HashMap;
 
@@ -57,7 +60,10 @@ pub fn current_tree() -> Vec<Proc> {
     tree_of(&process_table(), std::process::id())
 }
 
-/// Memory of the whole browser (main process included), in KiB.
+/// Memory of the whole browser (main process included), in KiB. PSS on Linux,
+/// private commit on Windows; both are memory the browser cannot hand back to
+/// another process, which is why the smokes ratio them instead of comparing
+/// absolute sizes across platforms.
 pub fn tree_memory_kb() -> u64 {
     current_tree()
         .iter()
@@ -65,10 +71,11 @@ pub fn tree_memory_kb() -> u64 {
         .sum()
 }
 
-/// Memory in KiB and the PIDs of the running web (renderer) processes,
-/// both from a single process-table scan. The resources page and the memory
-/// self-test need the two together; calling [`tree_memory_kb`] and
-/// [`web_process_pids`] back to back walked the whole table twice.
+/// Memory in KiB (PSS on Linux, private commit on Windows) and the PIDs of the
+/// running web (renderer) processes, both from a single process-table scan. The
+/// resources page and the memory self-test need the two together; calling
+/// [`tree_memory_kb`] and [`web_process_pids`] back to back walked the whole
+/// table twice.
 pub fn tree_snapshot() -> (u64, Vec<u32>) {
     let tree = current_tree();
 
@@ -190,7 +197,7 @@ pub fn is_alive(pid: u32) -> bool {
         .unwrap_or(false)
 }
 
-// Windows: Toolhelp for the process table, the kernel for each working set.
+// Windows: Toolhelp for the process table, the kernel for each private commit.
 
 #[cfg(windows)]
 mod win {
@@ -200,7 +207,7 @@ mod win {
         TH32CS_SNAPPROCESS,
     };
     use windows_sys::Win32::System::ProcessStatus::{
-        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS,
+        GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX,
     };
     use windows_sys::Win32::System::Threading::{
         OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
@@ -227,19 +234,33 @@ mod win {
             (narrow != 0).then_some(Self(narrow))
         }
 
-        /// Working set in KiB, or 0 when the query is refused.
-        pub fn working_set_kb(&self) -> u64 {
+        /// Private commit in KiB, or 0 when the query is refused. A refusal
+        /// cannot be told apart from a genuinely empty process here, so the
+        /// memory smoke rejects a zero reading instead of turning it into an
+        /// absurd growth figure.
+        pub fn private_kb(&self) -> u64 {
+            // `PROCESS_MEMORY_COUNTERS_EX` extends `PROCESS_MEMORY_COUNTERS`
+            // with `PrivateUsage`; the call still takes the shorter pointer
+            // type, so the buffer is cast and `cb` names its real size.
             // SAFETY: the counters struct is plain data, its `cb` is set to
-            // its own size as the API requires, and the handle is live.
-            let mut counters: PROCESS_MEMORY_COUNTERS = unsafe { std::mem::zeroed() };
+            // the size the API is told, and the handle is live.
+            let mut counters: PROCESS_MEMORY_COUNTERS_EX = unsafe { std::mem::zeroed() };
 
-            counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS>() as u32;
+            counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
 
-            // SAFETY: the handle is live and `counters` outlives the call.
-            let ok = unsafe { GetProcessMemoryInfo(self.0, &mut counters, counters.cb) } != 0;
+            // SAFETY: the handle is live, `counters` outlives the call, and the
+            // cast is the documented way to ask the API for the EX fields.
+            let ok = unsafe {
+                GetProcessMemoryInfo(
+                    self.0,
+                    (&mut counters as *mut PROCESS_MEMORY_COUNTERS_EX)
+                        .cast::<PROCESS_MEMORY_COUNTERS>(),
+                    counters.cb,
+                )
+            } != 0;
 
             if ok {
-                (counters.WorkingSetSize / 1024) as u64
+                (counters.PrivateUsage / 1024) as u64
             } else {
                 0
             }
@@ -305,7 +326,7 @@ fn process_table() -> Vec<Proc> {
 
 #[cfg(windows)]
 pub fn process_memory_kb(pid: u32) -> u64 {
-    win::Process::open(pid).map_or(0, |process| process.working_set_kb())
+    win::Process::open(pid).map_or(0, |process| process.private_kb())
 }
 
 #[cfg(windows)]

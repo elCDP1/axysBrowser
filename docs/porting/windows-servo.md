@@ -330,7 +330,8 @@ Linux measures PSS from `/proc`; Windows has no PSS. The equivalents:
   number that matters: memory the process holds and no one else can reclaim.
   Working set alone overstates retention because it includes shared pages and
   pages the OS can trim.
-* **Working set** — `WorkingSetSize`, reported but never used as the gate.
+* **Working set** — `WorkingSetSize`; not read at all, because summing it over
+  shared pages overstates what the browser retains.
 * **Process and thread counts**, and GDI/USER handle counts
   (`GetGuiResources`) as the graphics-resource proxy, since there is no
   DMA-BUF accounting.
@@ -339,14 +340,16 @@ The existing self-test hooks (`AXYS_MEM_SMOKE`) and the tab lifecycle checks
 are kept. The Windows probe is a `#[cfg(windows)]` module inside
 `ui/memprobe.rs`, not a separate file: the Linux `/proc` path is compiled out
 entirely, and the Windows one walks the process table with Toolhelp and reads
-each working set with `GetProcessMemoryInfo`. What it reports today is the
-working set only — the private-commit figure from
-`PROCESS_MEMORY_COUNTERS_EX` is not read yet — so
-`.github/mem-smoke-windows.sh` gates that the tabs close and the packaged
-process exits, not what the tabs retain. The schedule from `rest-smoke.sh`
-(idle / 1 / 5 / 10 / 20 tabs, repeated open-close, long navigation, window
-close) is reused with Windows thresholds, which have to be measured before
-they are written down.
+`PROCESS_MEMORY_COUNTERS_EX::PrivateUsage` for each process — private commit,
+which is what the gate uses. Measured on the packaged build over three runs:
+four loaded pages add 313688–340488 KiB, and closing them leaves 1–10% of that
+behind (one cycle gave back more than the tabs had added).
+`.github/mem-smoke-windows.sh` judges that ratio: the growth must clear
+65536 KiB and, from the second cycle on, the residue must stay under 25% of it.
+The last-tab and window-close phases still prove the views are freed and the
+packaged process exits on its own. The full `rest-smoke.sh` ladder
+(idle / 1 / 5 / 10 / 20 tabs, repeated open-close, long navigation) is still
+Linux-only.
 
 The one design decision that decides whether memory works: **the delegate must
 not own the window state**. `AppState` owns the `WebView`, the `WebView` owns
@@ -509,13 +512,15 @@ the release build. Added on `windows`:
    ANGLE bindings, NASM for `aws-lc-sys`, the ANGLE DLLs beside the binary,
    a dependency cache (key `servo-0.7-angle`) and a long timeout — a cold build
    is ~25 minutes, a cached one ~4.
-3. Windows memory smoke: the ported `mem-smoke` schedule with private-commit
-   thresholds.
+3. Windows memory smoke: **done** for the `mem-smoke` schedule — private
+   commit read through `PROCESS_MEMORY_COUNTERS_EX` and judged as a ratio, with
+   thresholds measured on the packaged build (§6). The `rest-smoke` tab ladder
+   (1 / 5 / 10 / 20 tabs) is still Linux-only.
 4. A sync check: shared modules must hash identically on `main` and `windows`;
    a divergence fails the job instead of being discovered at port time.
 
-Items 1 and 2 have landed and run on every push to `windows`; items 3 and 4
-are still open.
+Items 1–3 have landed and run on every push to `windows`; item 4 is still
+open.
 
 ## 10. Versioning and synchronisation
 
@@ -535,11 +540,11 @@ are still open.
 | --- | --- | --- |
 | 0 | audit, branch `windows`, 1.3.0 version bump | done |
 | 1 | this report, dependency proposal, POC source | done |
-| 2 | POC compiled and run on Windows CI; GTK4-on-Windows + Servo texture proven; memory baseline measured | **done**; the POC is green and the packaged build reports private-commit figures, but no thresholds are set yet (§9 item 3) |
+| 2 | POC compiled and run on Windows CI; GTK4-on-Windows + Servo texture proven; memory baseline measured | **done**; the POC is green and the packaged build's smoke gates retention on measured private-commit thresholds (§6) |
 | 3 | engine facade + `webkit` move, no behaviour change, Linux green | done (see §5) |
 | 4 | seam types, then the `servo` backend: navigation, tabs, permissions, popups, zoom, downloads | **landed and running on Windows** for navigation, tabs and zoom; permissions, popups and downloads are not wired yet, and find/print/MHTML say so instead of faking it (see §8) |
 | 5 | the five gaps (find, print, MHTML, DevTools, tracker blocking) | open, needs a decision each |
-| 6 | Windows CI: smokes, memory, packaging | packaging and the packaged-exe load smoke **done**; memory thresholds open |
+| 6 | Windows CI: smokes, memory, packaging | **done**; the packaged-exe smoke judges load and private-commit retention, and packaging is verified |
 
 ## 12. Open questions
 
@@ -548,12 +553,12 @@ are still open.
 3. **Tracker blocking** — Servo has no ITP equivalent, so keeping the feature
    means an in-house list applied at `request_navigation`/`load_web_resource`,
    and that needs its own design.
-4. **Memory thresholds** — `mem-smoke-windows.sh` prints private commit but
-   judges nothing, because no ceiling has been justified for this backend yet.
-5. **The blocking DLL at shutdown** — the exit path skips the detach
+4. **The blocking DLL at shutdown** — the exit path skips the detach
    notification that hangs (§8) instead of naming the module behind it.
 
 Settled since this report was written: the 1.3.0 definition (tag `v1.3.0`, an
 ancestor of this branch), GTK4 DLL bundling (the zip ships the runtime and CI
-starts the staged exe), and the GPU path (the picture bridge is a CPU copy, and
-`set_hardware_acceleration` only records the setting).
+starts the staged exe), the GPU path (the picture bridge is a CPU copy, and
+`set_hardware_acceleration` only records the setting), and the memory gate
+(private commit through `PROCESS_MEMORY_COUNTERS_EX`, judged as a ratio against
+thresholds measured on the packaged build).

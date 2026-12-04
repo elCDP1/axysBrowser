@@ -1,6 +1,6 @@
 # Phase 4: the engine seam API
 
-Status: **landed on both backends**, with the memory gate still open.
+Status: **landed on both backends**, memory gate included.
 
 Steps 1–7 are in the tree. `View`, `WeakView`, `Session` and `ViewConfig`
 exist, `Session` is built once per window and is the only thing that creates
@@ -18,9 +18,8 @@ is `Rc<dyn Fn(&View, AuthPrompt)>`.
 `grep -rn webkit6 src | grep -v engine/` is empty — and both backends compile
 and run: WebKitGTK on Linux, Servo on Windows (§8.1). The plan below is kept
 as the record of how the seam was reached, and §8.1 records where the real API
-disagreed with it. What is still missing is the Servo memory gate (§8.1,
-step 7) and the five capabilities in §4, which the backend reports as
-unsupported. The contract it was built against:
+disagreed with it. What is still missing is the five capabilities in §4, which
+the backend reports as unsupported. The contract it was built against:
 
 | Seam item | What the Servo backend must do |
 | --- | --- |
@@ -471,13 +470,12 @@ In order, each behind the seam so the interface never changes again:
 
 Steps 1–6 are in the tree and running (`engine/servo.rs`,
 `servo/{view,session,download}.rs`), written against the published 0.7
-sources rather than from memory. Step 7 is partial: `ui/memprobe.rs` now has a
-`#[cfg(windows)]` module (Toolhelp for the process table,
-`GetProcessMemoryInfo` for each working set), so the smoke reports figures on
-Windows, but only `WorkingSetSize` is read. The private-commit number
-(`PROCESS_MEMORY_COUNTERS_EX`) and the thresholds that would gate on it are
-still open; that is why `mem-smoke-windows.sh` judges that tabs close and the
-process exits, not that memory is retained.
+sources rather than from memory. Step 7 landed: `ui/memprobe.rs` has a `#[cfg(windows)]` module (Toolhelp for
+the process table, `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage` for each
+process), and `mem-smoke-windows.sh` gates on the ratio of retained private
+commit, with thresholds measured on the packaged build (§6 of the port
+report). The `rest-smoke` tab ladder (1 / 5 / 10 / 20 tabs) is still
+Linux-only.
 
 Four places where the plan and the real API disagreed, and what was done:
 
