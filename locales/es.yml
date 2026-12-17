@@ -63,6 +63,18 @@ settings:
   permissions_reset: "Olvidar todo"
   permissions_cleared: "Permisos olvidados."
   permissions_clear_failed: "No se pudieron olvidar los permisos."
+  mouse_gestures: "Gestos del ratón"
+  mouse_gestures_description: "Arrastrar con el botón derecho: izquierda Atrás, derecha Adelante, abajo Cerrar pestaña, arriba Recargar."
+  auto_unload: "Descargar pestañas inactivas"
+  auto_unload_description: "Suspender las pestañas que llevan tiempo sin estar activas para liberar memoria."
+  off: "Desactivado"
+  minutes: "%{minutes} min"
+  memory_limit: "Límite de memoria"
+  memory_limit_description: "Presupuesto global del navegador. Aún no se aplica; se guarda para las herramientas de memoria."
+  memory_limit_mb: "%{mb} MiB"
+
+tab:
+  suspended: "Pestaña suspendida. Haz clic para recargar."
 
 error:
   crashed_title: "Esta página ha fallado"
@@ -123,6 +135,9 @@ tools:
   resources_graph: "Últimos 60 segundos"
   resources_tabs: "Pestañas"
   resources_active: "Activa"
+  resources_suspended: "Suspendida"
+  resources_suspend: "Suspender"
+  resources_free_memory: "Liberar memoria"
   resources_close: "Cerrar"
   resources_note: "Memoria total del navegador (proceso principal y ayudantes de WebKit). WebKit no expone una cifra por pestaña."
 

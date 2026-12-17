@@ -63,6 +63,10 @@ pub struct PageCallbacks {
     /// Snapshot of the window's open tabs (resources page).
     pub tab_rows: Rc<dyn Fn() -> Vec<TabRow>>,
     pub on_close_tab: Rc<dyn Fn(usize)>,
+    /// Suspends one tab (drops its engine view and shows the placeholder).
+    pub on_suspend_tab: Rc<dyn Fn(usize)>,
+    /// Suspends every inactive tab that can be suspended.
+    pub on_free_memory: Rc<dyn Fn()>,
     /// Runs a page/system action through the window's `win.*` actions.
     pub on_tool: Rc<dyn Fn(ToolAction)>,
     /// Zoom level of the active web view, if a page is loaded.
@@ -88,6 +92,8 @@ pub fn route(
         permissions,
         tab_rows,
         on_close_tab,
+        on_suspend_tab,
+        on_free_memory,
         on_tool,
         zoom_level,
         show_picker,
@@ -122,6 +128,8 @@ pub fn route(
             build_resources(ResourcesDeps {
                 tab_rows,
                 on_close_tab,
+                on_suspend_tab,
+                on_free_memory,
             })
             .upcast(),
         ),

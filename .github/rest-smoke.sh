@@ -219,6 +219,125 @@ PY
 # Report the measurement's own status: CI fails on it, so it must not depend
 # on how the EXIT trap above unwinds.
 RESULT=$?
+
+if [ "$RESULT" -ne 0 ]; then
+  trap - EXIT
+  cleanup
+  exit "$RESULT"
+fi
+
+# The idle browser has served its purpose; stop its whole group before the
+# ladder opens more tabs.
+kill -TERM -- "-$PID" 2>/dev/null
+sleep 1
+kill -KILL -- "-$PID" 2>/dev/null
+PID=""
+
+# Tab ladder: the same self-test the Windows rest smoke runs (`AXYS_REST_SMOKE`,
+# src/ui/restsmoke.rs): idle, then 1 / 5 / 10 / 20 tabs of axys://resources.
+# The idle PSS bound above already gates the browser's baseline; this phase
+# checks that every rung opens, keeps the native internal pages free of web
+# processes and reports a readable memory figure.
+LADDER_LOG="$WORK/ladder.log"
+export AXYS_REST_SMOKE=1
+DEADLINE=$((SECONDS + 180))
+setsid ./target/debug/axysbrowser axys://resources > "$LADDER_LOG" 2>&1 &
+PID=$!
+
+while [ "$SECONDS" -lt "$DEADLINE" ]; do
+  grep -aq "REST_SMOKE_DONE" "$LADDER_LOG" 2>/dev/null && break
+  kill -0 "$PID" 2>/dev/null || break
+  sleep 1
+done
+
+grep -a "REST_SMOKE" "$LADDER_LOG" || true
+
+if ! grep -aq "REST_SMOKE_DONE" "$LADDER_LOG"; then
+  echo "REST LADDER DID NOT FINISH"
+  tail -n 40 "$LADDER_LOG"
+  RESULT=1
+else
+  ENDED=""
+  for _ in $(seq 1 30); do
+    if ! kill -0 "$PID" 2>/dev/null; then
+      ENDED=1
+      break
+    fi
+    sleep 1
+  done
+
+  if grep -q "Gtk-CRITICAL" "$LADDER_LOG"; then
+    echo "CRITICAL GTK ERRORS IN THE REST LADDER"
+    cat "$LADDER_LOG"
+    RESULT=1
+  elif [ -z "$ENDED" ]; then
+    echo "THE BROWSER DID NOT EXIT AFTER REST_SMOKE_DONE"
+    RESULT=1
+  else
+    python3 - "$LADDER_LOG" <<'PY'
+import re
+import sys
+
+lines = [l for l in open(sys.argv[1], errors="replace") if "REST_SMOKE_" in l]
+
+
+def fields(line):
+    return {k: int(v) for k, v in re.findall(r"(\w+)=(\d+)", line)}
+
+
+idle = [fields(l) for l in lines if "REST_SMOKE_IDLE" in l]
+rungs = [fields(l) for l in lines if "REST_SMOKE_TABS" in l]
+problems = [l.strip() for l in lines if "REST_SMOKE_ERROR" in l]
+
+if len(idle) != 1:
+    problems.append(f"expected one idle line, got {len(idle)}")
+else:
+    i = idle[0]
+    print(f"ladder idle: {i['tabs']} tab(s), {i['kb'] / 1024:.1f} MiB PSS")
+
+    if i["tabs"] != 1:
+        problems.append(f"idle: expected 1 tab, got {i['tabs']}")
+    if i["kb"] <= 0:
+        problems.append("idle: memory could not be read")
+    if i["web"] != 0:
+        problems.append(f"idle: {i['web']} web process(es) on a native internal page")
+
+expected = [1, 5, 10, 20]
+if [r["target"] for r in rungs] != expected:
+    problems.append(
+        f"expected ladder targets {expected}, got {[r['target'] for r in rungs]}"
+    )
+
+for r in rungs:
+    target = r["target"]
+    print(
+        f"ladder {r['tabs']} tab(s): opened={r['opened']}, "
+        f"{r['kb'] / 1024:.1f} MiB PSS"
+    )
+
+    if r["tabs"] != target:
+        problems.append(f"rung {target}: expected {target} tabs, got {r['tabs']}")
+    if r["opened"] != 1:
+        problems.append(f"rung {target}: the tabs did not open")
+    if r["web"] != 0:
+        problems.append(
+            f"rung {target}: {r['web']} web process(es) on a native internal page"
+        )
+    if r["kb"] <= 0:
+        problems.append(f"rung {target}: memory could not be read")
+
+if problems:
+    print("REST LADDER FAILED")
+    for p in problems:
+        print(" -", p)
+    sys.exit(1)
+
+print("REST LADDER OK")
+PY
+    RESULT=$?
+  fi
+fi
+
 trap - EXIT
 cleanup
 exit "$RESULT"

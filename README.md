@@ -56,6 +56,17 @@ GTK4 and WebKitGTK 6.
   replace what you copied
 - Permission answers stay bound to the origin that asked: navigating while the
   prompt is open cancels the grant, and nothing is remembered for the new page
+- Mouse gestures (Settings → Mouse gestures, on by default): right-button drag
+  left Back, right Forward, down Close tab, up Reload. Short right-clicks are
+  left alone so context menus still work.
+- Tab unloading: inactive tabs can be suspended, dropping their engine view and
+  showing a themed "Tab suspended. Click to reload." placeholder; clicking it
+  recreates the view at the saved URL. The active tab and tabs playing audio
+  are never unloaded. Configure automatic unloading in Settings (Off / 5 / 15 /
+  30 / 60 minutes, default 15), or suspend one tab or all inactive tabs from
+  `axys://resources` (Suspend / Free memory now).
+- Settings also store a global memory limit (Off / 512 / 1024 / 2048 / 4096
+  MiB) for the memory tools; it is not enforced yet.
 - Tracking prevention (WebKit ITP) and cookie policy settings
 - Search engines: Brave (default), DuckDuckGo, Google, Bing, Yahoo, Startpage, Ecosia, Qwant
 - Find in page (Ctrl+F), reopen closed tab (Ctrl+Shift+T)
@@ -178,7 +189,7 @@ cargo fmt --all --check                  # formatting
 cargo clippy --locked --all-targets -- -D warnings
 xvfb-run -a bash .github/gui-smoke.sh    # startup + a real page render under Xvfb
 xvfb-run -a bash .github/mem-smoke.sh    # open/close tabs, assert WebViews free
-xvfb-run -a bash .github/rest-smoke.sh   # idle memory with one internal page
+xvfb-run -a bash .github/rest-smoke.sh   # idle memory with one internal page (plus the AXYS_REST_SMOKE ladder)
 xvfb-run -a bash .github/mhtml-smoke.sh  # export a page to MHTML and inspect it
 xvfb-run -a bash .github/history-smoke.sh # a visit reaches history.toml on exit
 ```
@@ -204,7 +215,9 @@ pages caused.
 
 `rest-smoke.sh` opens nothing but `axys://resources` and checks that the
 whole process tree stays under 160 MiB PSS while idle and that no web
-process is left running for a native page. It also recomputes the GL
+process is left running for a native page. It then runs the shared
+`AXYS_REST_SMOKE` ladder (`src/ui/restsmoke.rs`: idle, then 1 / 5 / 10 / 20
+`axys://resources` tabs) and checks the reported tab counts and load flags. It also recomputes the GL
 evidence itself (render node, kernel driver, `LIBGL_ALWAYS_SOFTWARE`,
 Mesa driver) and fails unless the renderer the app picked matches it, so a
 `/dev/dri` entry backed by a fake driver cannot pass as hardware. It is the

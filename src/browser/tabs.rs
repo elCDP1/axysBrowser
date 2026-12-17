@@ -1,5 +1,6 @@
 use gtk::Stack;
 use std::rc::Rc;
+use std::time::Instant;
 use webkit6::WebView;
 
 /// Opens a tab; `None` = blank new tab, `Some(uri)` = starting page.
@@ -11,7 +12,13 @@ pub struct Tab {
     pub title: String,
     pub uri: String,
     pub content: Stack,
-    pub web_view: WebView,
+    /// `None` while the tab is suspended: its engine view was dropped to free
+    /// the page's memory and is recreated on reactivation.
+    pub web_view: Option<WebView>,
+    /// True while the tab has no engine view and shows the placeholder.
+    pub is_suspended: bool,
+    /// When this tab was last the active tab (for automatic unloading).
+    pub last_active: Instant,
     pub history: Vec<String>,
     pub history_index: usize,
     /// Incremented on every web navigation started from the UI; lets the
@@ -32,13 +39,30 @@ impl Tab {
             title: rust_i18n::t!("app.new_tab").to_string(),
             uri: "axys://newtab".to_string(),
             content,
-            web_view,
+            web_view: Some(web_view),
+            is_suspended: false,
+            last_active: Instant::now(),
             history: vec!["axys://newtab".to_string()],
             history_index: 0,
             nav_serial: 0,
             committed: false,
             return_to_internal: false,
         }
+    }
+
+    /// Drops the engine view and marks the tab suspended. The caller removes
+    /// the view's widget from the tab's stack and shows the placeholder.
+    pub fn mark_suspended(&mut self) -> Option<WebView> {
+        self.is_suspended = true;
+
+        self.web_view.take()
+    }
+
+    /// Installs a freshly created view and clears the suspended state.
+    pub fn mark_reactivated(&mut self, view: WebView) {
+        self.web_view = Some(view);
+        self.is_suspended = false;
+        self.last_active = Instant::now();
     }
 
     pub fn can_go_back(&self) -> bool {
@@ -72,6 +96,24 @@ impl Tab {
 
         self.history.get(self.history_index).cloned()
     }
+}
+
+/// Whether an inactive tab is due for automatic suspension. Tabs playing
+/// audio are never unloaded; a suspended or active tab is left alone; `None`
+/// (or `Some(0)`) disables automatic unloading. (Tabs have no pin state in
+/// this browser, so only audio and activity keep a tab alive.)
+pub fn auto_unload_due(
+    inactive_secs: u64,
+    limit_minutes: Option<u64>,
+    is_active: bool,
+    is_suspended: bool,
+    is_playing_audio: bool,
+) -> bool {
+    let Some(minutes) = limit_minutes.filter(|minutes| *minutes > 0) else {
+        return false;
+    };
+
+    !is_active && !is_suspended && !is_playing_audio && inactive_secs >= minutes.saturating_mul(60)
 }
 
 /// Bounds per-tab memory on long sessions / SPA navigation storms.
@@ -114,6 +156,20 @@ mod tests {
             history.iter().map(|entry| entry.to_string()).collect(),
             index,
         )
+    }
+
+    #[test]
+    fn auto_unload_respects_the_limit_active_tabs_and_audio() {
+        assert!(!auto_unload_due(3600, None, false, false, false));
+        assert!(!auto_unload_due(3600, Some(0), false, false, false));
+        assert!(!auto_unload_due(899, Some(15), false, false, false));
+        assert!(auto_unload_due(900, Some(15), false, false, false));
+
+        // The active tab, an already suspended tab and a tab playing audio
+        // are never unloaded.
+        assert!(!auto_unload_due(3600, Some(15), true, false, false));
+        assert!(!auto_unload_due(3600, Some(15), false, true, false));
+        assert!(!auto_unload_due(3600, Some(15), false, false, true));
     }
 
     #[test]

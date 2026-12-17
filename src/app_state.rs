@@ -116,6 +116,10 @@ fn default_language() -> String {
     "en".to_string()
 }
 
+fn default_auto_unload_minutes() -> Option<u64> {
+    Some(15)
+}
+
 type LanguageListener = Weak<dyn Fn()>;
 type LanguageListeners = Rc<RefCell<Vec<LanguageListener>>>;
 type SettingsListener = Weak<dyn Fn()>;
@@ -230,6 +234,20 @@ pub struct UserSettings {
 
     #[serde(default = "default_language")]
     pub language: String,
+
+    /// Right-button drag gestures: left Back, right Forward, down Close tab,
+    /// up Reload.
+    #[serde(default = "default_true")]
+    pub enable_mouse_gestures: bool,
+
+    /// Suspend an inactive tab after this many minutes (`None` = never).
+    #[serde(default = "default_auto_unload_minutes")]
+    pub auto_unload_tabs_minutes: Option<u64>,
+
+    /// Global memory budget in MiB (`None` = no limit). Stored for the
+    /// resources tooling; it is not enforced yet.
+    #[serde(default)]
+    pub global_memory_limit_mb: Option<usize>,
 }
 
 impl Default for UserSettings {
@@ -243,6 +261,9 @@ impl Default for UserSettings {
             cookie_policy: default_cookie_policy(),
             allow_clipboard_reads: true,
             language: default_language(),
+            enable_mouse_gestures: true,
+            auto_unload_tabs_minutes: default_auto_unload_minutes(),
+            global_memory_limit_mb: None,
         }
     }
 }
@@ -643,6 +664,25 @@ impl AppState {
         gtk::glib::timeout_add_seconds_local_once(30, move || watchdog.abort());
     }
 
+    /// Mouse gestures are read live by the window's gesture detector.
+    pub fn set_mouse_gestures(&self, enabled: bool) -> bool {
+        self.commit_settings(|settings| settings.enable_mouse_gestures = enabled)
+    }
+
+    /// `Some(0)` means "off", the same as `None`.
+    pub fn set_auto_unload_tabs_minutes(&self, minutes: Option<u64>) -> bool {
+        let normalized = minutes.filter(|minutes| *minutes > 0);
+
+        self.commit_settings(|settings| settings.auto_unload_tabs_minutes = normalized)
+    }
+
+    /// `Some(0)` means "no limit", the same as `None`.
+    pub fn set_global_memory_limit_mb(&self, limit: Option<usize>) -> bool {
+        let normalized = limit.filter(|limit| *limit > 0);
+
+        self.commit_settings(|settings| settings.global_memory_limit_mb = normalized)
+    }
+
     pub fn set_language(&self, language: &str) -> bool {
         let language = i18n::normalize_locale(language);
 
@@ -766,6 +806,9 @@ mod tests {
         assert_eq!(settings.cookie_policy, "no-third-party");
         assert!(settings.allow_clipboard_reads);
         assert_eq!(settings.language, "en");
+        assert!(settings.enable_mouse_gestures);
+        assert_eq!(settings.auto_unload_tabs_minutes, Some(15));
+        assert_eq!(settings.global_memory_limit_mb, None);
     }
 
     #[test]
@@ -783,6 +826,9 @@ mod tests {
         assert_eq!(settings.search_engine, "brave");
         assert_eq!(settings.cookie_policy, "no-third-party");
         assert!(settings.allow_clipboard_reads);
+        assert!(settings.enable_mouse_gestures);
+        assert_eq!(settings.auto_unload_tabs_minutes, Some(15));
+        assert_eq!(settings.global_memory_limit_mb, None);
     }
 
     #[test]
