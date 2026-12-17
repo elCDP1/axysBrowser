@@ -474,8 +474,11 @@ sources rather than from memory. Step 7 landed: `ui/memprobe.rs` has a `#[cfg(wi
 the process table, `PROCESS_MEMORY_COUNTERS_EX::PrivateUsage` for each
 process), and `mem-smoke-windows.sh` gates on the ratio of retained private
 commit, with thresholds measured on the packaged build (§6 of the port
-report). The `rest-smoke` tab ladder (1 / 5 / 10 / 20 tabs) is still
-Linux-only.
+report). The shared `AXYS_REST_SMOKE` tab ladder (`src/ui/restsmoke.rs`:
+idle, then 1 / 5 / 10 / 20 tabs of `axys://resources`) runs on both branches;
+`.github/rest-smoke-windows.sh` judges the packaged exe against private-commit
+ceilings measured on it (§6), while `.github/rest-smoke.sh` keeps the Linux
+idle PSS bound and runs the same ladder for tab counts and load flags.
 
 Four places where the plan and the real API disagreed, and what was done:
 

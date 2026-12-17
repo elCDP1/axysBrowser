@@ -70,6 +70,12 @@ impl View {
         self.inner.favicon()
     }
 
+    /// Whether the page is currently playing audio: automatic tab unloading
+    /// keeps a playing tab alive.
+    pub fn is_playing_audio(&self) -> bool {
+        self.inner.is_playing_audio()
+    }
+
     /// Whether the page's audio is muted (the tab menu's mute entry).
     pub fn is_muted(&self) -> bool {
         self.inner.is_muted()

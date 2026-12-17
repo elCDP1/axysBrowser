@@ -160,6 +160,13 @@ impl View {
         None
     }
 
+    /// Whether the page is playing audio. Servo 0.7 exposes no audio-state
+    /// query, so automatic tab unloading cannot detect a playing tab here and
+    /// treats none as playing (documented gap).
+    pub fn is_playing_audio(&self) -> bool {
+        false
+    }
+
     /// Whether the page's audio is muted.
     ///
     /// Servo 0.7 has no per-page mute, so this records the tab menu's choice

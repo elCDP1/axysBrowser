@@ -53,7 +53,7 @@ async fn wait_until(timeout: Duration, mut condition: impl FnMut() -> bool) -> b
 fn ready_view(tabs: &Rc<RefCell<Vec<Tab>>>) -> Option<View> {
     tabs.borrow()
         .iter()
-        .map(|tab| tab.web_view.clone())
+        .filter_map(|tab| tab.web_view.clone())
         .find(|view| !view.is_loading() && view.title().as_deref() == Some(READY_TITLE))
 }
 

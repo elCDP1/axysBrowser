@@ -23,12 +23,15 @@ pub struct TabRow {
     pub title: String,
     pub url: String,
     pub active: bool,
+    pub suspended: bool,
 }
 
 pub struct ResourcesDeps {
     /// Snapshot of the window's open tabs, newest ordering preserved.
     pub tab_rows: Rc<dyn Fn() -> Vec<TabRow>>,
     pub on_close_tab: Rc<dyn Fn(usize)>,
+    pub on_suspend_tab: Rc<dyn Fn(usize)>,
+    pub on_free_memory: Rc<dyn Fn()>,
 }
 
 /// Samples kept for the sparkline (one per second).
@@ -55,7 +58,11 @@ fn stat(label: &str) -> (Box, Label) {
     (column, value)
 }
 
-fn build_tab_list(rows: &[TabRow], on_close_tab: &Rc<dyn Fn(usize)>) -> Box {
+fn build_tab_list(
+    rows: &[TabRow],
+    on_close_tab: &Rc<dyn Fn(usize)>,
+    on_suspend_tab: &Rc<dyn Fn(usize)>,
+) -> Box {
     let list = Box::new(Orientation::Vertical, 6);
 
     list.set_hexpand(true);
@@ -94,6 +101,29 @@ fn build_tab_list(rows: &[TabRow], on_close_tab: &Rc<dyn Fn(usize)>) -> Box {
             line.append(&active);
         }
 
+        if row.suspended {
+            let suspended = Label::new(Some(&rust_i18n::t!("tools.resources_suspended")));
+
+            suspended.add_css_class("dim-label");
+
+            line.append(&suspended);
+        } else if !row.active {
+            let suspend = Button::with_label(&rust_i18n::t!("tools.resources_suspend"));
+
+            suspend.add_css_class("flat");
+
+            {
+                let on_suspend_tab = on_suspend_tab.clone();
+                let id = row.id;
+
+                suspend.connect_clicked(move |_| {
+                    on_suspend_tab(id);
+                });
+            }
+
+            line.append(&suspend);
+        }
+
         let close = Button::with_label(&rust_i18n::t!("tools.resources_close"));
 
         close.add_css_class("flat");
@@ -119,6 +149,8 @@ pub fn build_resources(deps: ResourcesDeps) -> ScrolledWindow {
     let ResourcesDeps {
         tab_rows,
         on_close_tab,
+        on_suspend_tab,
+        on_free_memory,
     } = deps;
 
     let page = Box::new(Orientation::Vertical, 16);
@@ -254,12 +286,31 @@ pub fn build_resources(deps: ResourcesDeps) -> ScrolledWindow {
     tabs_caption.add_css_class("title-3");
 
     tabs_caption.set_halign(gtk::Align::Start);
+    tabs_caption.set_hexpand(true);
+
+    let free_memory = Button::with_label(&rust_i18n::t!("tools.resources_free_memory"));
+
+    free_memory.add_css_class("flat");
+    free_memory.set_valign(gtk::Align::Center);
+
+    {
+        let on_free_memory = on_free_memory.clone();
+
+        free_memory.connect_clicked(move |_| {
+            on_free_memory();
+        });
+    }
+
+    let tabs_header = Box::new(Orientation::Horizontal, 10);
+
+    tabs_header.append(&tabs_caption);
+    tabs_header.append(&free_memory);
 
     let list = Box::new(Orientation::Vertical, 6);
 
     list.set_hexpand(true);
 
-    page.append(&tabs_caption);
+    page.append(&tabs_header);
     page.append(&list);
 
     let note = Label::new(Some(&rust_i18n::t!("tools.resources_note")));
@@ -290,6 +341,7 @@ pub fn build_resources(deps: ResourcesDeps) -> ScrolledWindow {
         let list = list.clone();
         let tab_rows = tab_rows.clone();
         let on_close_tab = on_close_tab.clone();
+        let on_suspend_tab = on_suspend_tab.clone();
         let last_rows: Rc<RefCell<Vec<TabRow>>> = Rc::new(RefCell::new(Vec::new()));
 
         Rc::new(move || {
@@ -324,7 +376,7 @@ pub fn build_resources(deps: ResourcesDeps) -> ScrolledWindow {
                     list.remove(&child);
                 }
 
-                list.append(&build_tab_list(&rows, &on_close_tab));
+                list.append(&build_tab_list(&rows, &on_close_tab, &on_suspend_tab));
 
                 *last_rows = rows;
             }

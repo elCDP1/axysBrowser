@@ -7,14 +7,16 @@
 # folder on PATH and GDK_PIXBUF_MODULEDIR pointing at the staged loaders — so a
 # payload that only works in the loose build tree fails here.
 #
-# Two things are judged. Load: every page the self-test opens must have REALLY
+# Three things are judged. Load: every page the self-test opens must have REALLY
 # loaded (the page sets its title to a marker from script, so a blank view
 # cannot pass), in each open/close cycle and in the last-tab and window-close
-# phases. Retention: Servo renders in this process, so the self-test's figure
-# is private commit (`PrivateUsage`) for the whole browser — memory nobody else
-# can reclaim. Closing the tabs must give back most of what their pages
-# committed, judged as a ratio of the measured growth (never an absolute size),
-# the same way the Linux script judges PSS.
+# phases. Views: every closed tab's `View` must be freed (weak reference dead),
+# like the Linux smoke's `views_freed`/`view_freed` checks. Retention: Servo
+# renders in this process, so the self-test's figure is private commit
+# (`PrivateUsage`) for the whole browser — memory nobody else can reclaim.
+# Closing the tabs must give back most of what their pages committed, judged
+# as a ratio of the measured growth (never an absolute size), the same way the
+# Linux script judges PSS.
 #
 # The self-test finishes by quitting the application, so the run also has to
 # END: the last line is followed by `app::run` returning, and a packaged build
@@ -184,6 +186,13 @@ for c in cycles:
         problems.append(f"cycle {n}: only {c['loaded']}/{c['opened']} pages loaded")
         continue
 
+    # A closed tab whose View is still alive means our own code still holds
+    # it (or a signal does): deterministic, no memory threshold involved.
+    if c["views_freed"] != c["opened"]:
+        problems.append(
+            f"cycle {n}: {c['opened'] - c['views_freed']} closed WebView(s) were never freed"
+        )
+
     # 0 KiB is a refused `GetProcessMemoryInfo`, not an empty browser: a fake
     # zero would turn the ratio into nonsense in either direction.
     if min(c["base_kb"], c["peak_kb"], c["after_kb"]) <= 0:
@@ -198,7 +207,7 @@ for c in cycles:
 
     print(
         f"cycle {n}: private commit {c['base_kb']} -> {c['peak_kb']} -> {c['after_kb']} KiB, "
-        f"grew {grown} KiB, residue {residue} KiB"
+        f"grew {grown} KiB, residue {residue} KiB, WebViews freed {c['views_freed']}/{c['opened']}"
     )
 
     # A page that never allocated would make the ratio meaningless, so the
@@ -223,11 +232,33 @@ for c in cycles:
             f"{grown} KiB the pages added (limit {MAX_RESIDUE_PERCENT}%)"
         )
 
-if len(last) != 1 or last[0]["loaded"] != 1:
-    problems.append("last tab: the page did not load after navigating to it")
+if len(last) != 1:
+    problems.append("last-tab phase did not report")
+else:
+    t = last[0]
+    if t["loaded"] != 1:
+        problems.append("last tab: the page did not load after navigating to it")
+    if t["tracked"] != 1 or t["view_freed"] != 1:
+        problems.append("last tab: the closed tab's WebView was not freed (still referenced)")
+    if t["tabs_left"] != 1:
+        problems.append(f"last tab: expected 1 fresh tab afterwards, found {t['tabs_left']}")
+    print(
+        f"last tab: {t['before_kb']} -> {t['after_kb']} KiB, "
+        f"WebView freed: {t['view_freed']}/{t['tracked']}"
+    )
 
-if len(window) != 1 or window[0]["loaded"] != 2:
-    problems.append("window close: the tabs opened before closing did not both load")
+if len(window) != 1:
+    problems.append("window-close phase did not report")
+else:
+    w = window[0]
+    if w["loaded"] != 2:
+        problems.append("window close: the tabs opened before closing did not both load")
+    if w["views_freed"] != w["tracked"]:
+        problems.append(
+            f"window close: {w['tracked'] - w['views_freed']} of {w['tracked']} WebView(s) "
+            "were never freed after closing the window (reference cycle)"
+        )
+    print(f"window close: {w['views_freed']}/{w['tracked']} WebViews freed")
 
 if problems:
     print("MEM SMOKE FAILED")

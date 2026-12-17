@@ -5,6 +5,10 @@ use std::rc::Rc;
 use crate::app_state::AppState;
 use crate::ui::menu::{ShowPicker, build_picker};
 
+const AUTO_UNLOAD_CHOICES: [Option<u64>; 5] = [None, Some(5), Some(15), Some(30), Some(60)];
+const MEMORY_LIMIT_CHOICES: [Option<usize>; 5] =
+    [None, Some(512), Some(1024), Some(2048), Some(4096)];
+
 fn row(title: &str, description: &str) -> Box {
     row_with_description(title, description).0
 }
@@ -377,6 +381,105 @@ pub fn build_settings(
         });
     }
 
+    let gestures_row = row(
+        &rust_i18n::t!("settings.mouse_gestures"),
+        &rust_i18n::t!("settings.mouse_gestures_description"),
+    );
+
+    let gestures_switch = Switch::new();
+
+    gestures_switch.set_active(state.settings.borrow().enable_mouse_gestures);
+
+    gestures_switch.set_valign(gtk::Align::Center);
+
+    gestures_row.append(&gestures_switch);
+
+    {
+        let state = state.clone();
+        let gestures_switch_weak = gestures_switch.downgrade();
+
+        gestures_switch.connect_active_notify(move |switch| {
+            if !state.set_mouse_gestures(switch.is_active())
+                && let Some(switch) = gestures_switch_weak.upgrade()
+            {
+                switch.set_tooltip_text(Some(&rust_i18n::t!("settings.save_failed")));
+                switch.set_active(!switch.is_active());
+            }
+        });
+    }
+
+    let auto_unload_row = row(
+        &rust_i18n::t!("settings.auto_unload"),
+        &rust_i18n::t!("settings.auto_unload_description"),
+    );
+
+    let selected_auto_unload = AUTO_UNLOAD_CHOICES
+        .iter()
+        .position(|choice| *choice == state.settings.borrow().auto_unload_tabs_minutes)
+        .unwrap_or(2);
+
+    let auto_unload_labels: Vec<String> = AUTO_UNLOAD_CHOICES
+        .iter()
+        .map(|choice| match choice {
+            None => rust_i18n::t!("settings.off").to_string(),
+            Some(minutes) => rust_i18n::t!("settings.minutes", minutes = *minutes).to_string(),
+        })
+        .collect();
+
+    let auto_unload = build_picker(
+        auto_unload_labels,
+        selected_auto_unload,
+        {
+            let state = state.clone();
+
+            Rc::new(move |picked| {
+                let minutes = AUTO_UNLOAD_CHOICES.get(picked).copied().flatten();
+
+                state.set_auto_unload_tabs_minutes(minutes)
+            })
+        },
+        show_picker.clone(),
+    );
+
+    auto_unload.set_valign(gtk::Align::Center);
+    auto_unload_row.append(&auto_unload);
+
+    let memory_limit_row = row(
+        &rust_i18n::t!("settings.memory_limit"),
+        &rust_i18n::t!("settings.memory_limit_description"),
+    );
+
+    let selected_memory_limit = MEMORY_LIMIT_CHOICES
+        .iter()
+        .position(|choice| *choice == state.settings.borrow().global_memory_limit_mb)
+        .unwrap_or(0);
+
+    let memory_limit_labels: Vec<String> = MEMORY_LIMIT_CHOICES
+        .iter()
+        .map(|choice| match choice {
+            None => rust_i18n::t!("settings.off").to_string(),
+            Some(mb) => rust_i18n::t!("settings.memory_limit_mb", mb = *mb).to_string(),
+        })
+        .collect();
+
+    let memory_limit = build_picker(
+        memory_limit_labels,
+        selected_memory_limit,
+        {
+            let state = state.clone();
+
+            Rc::new(move |picked| {
+                let limit = MEMORY_LIMIT_CHOICES.get(picked).copied().flatten();
+
+                state.set_global_memory_limit_mb(limit)
+            })
+        },
+        show_picker.clone(),
+    );
+
+    memory_limit.set_valign(gtk::Align::Center);
+    memory_limit_row.append(&memory_limit);
+
     #[cfg(target_os = "linux")]
     let permissions_row = remembered_permissions_row(permissions);
 
@@ -432,6 +535,12 @@ pub fn build_settings(
     page.append(&hw_row);
 
     page.append(&clipboard_row);
+
+    page.append(&gestures_row);
+
+    page.append(&auto_unload_row);
+
+    page.append(&memory_limit_row);
 
     #[cfg(target_os = "linux")]
     page.append(&permissions_row);

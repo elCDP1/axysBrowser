@@ -63,6 +63,18 @@ settings:
   permissions_reset: "Forget all"
   permissions_cleared: "Permissions forgotten."
   permissions_clear_failed: "Could not forget permissions."
+  mouse_gestures: "Mouse gestures"
+  mouse_gestures_description: "Right-button drag: left Back, right Forward, down Close tab, up Reload."
+  auto_unload: "Unload inactive tabs"
+  auto_unload_description: "Suspend tabs that have not been active for a while to free memory."
+  off: "Off"
+  minutes: "%{minutes} min"
+  memory_limit: "Memory limit"
+  memory_limit_description: "Global budget for the browser. Not enforced yet; stored for the memory tools."
+  memory_limit_mb: "%{mb} MiB"
+
+tab:
+  suspended: "Tab suspended. Click to reload."
 
 error:
   crashed_title: "This page crashed"
@@ -123,6 +135,9 @@ tools:
   resources_graph: "Last 60 seconds"
   resources_tabs: "Tabs"
   resources_active: "Active"
+  resources_suspended: "Suspended"
+  resources_suspend: "Suspend"
+  resources_free_memory: "Free memory now"
   resources_close: "Close"
   resources_note: "Total browser memory (main process plus WebKit helpers). WebKit does not expose a per-tab figure."
 

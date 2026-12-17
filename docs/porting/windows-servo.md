@@ -347,9 +347,22 @@ behind (one cycle gave back more than the tabs had added).
 `.github/mem-smoke-windows.sh` judges that ratio: the growth must clear
 65536 KiB and, from the second cycle on, the residue must stay under 25% of it.
 The last-tab and window-close phases still prove the views are freed and the
-packaged process exits on its own. The full `rest-smoke.sh` ladder
-(idle / 1 / 5 / 10 / 20 tabs, repeated open-close, long navigation) is still
-Linux-only.
+packaged process exits on its own. `.github/mem-smoke-windows.sh` judges the
+`views_freed`/`view_freed` counters as hard failures, matching the Linux
+smoke's checks, not just prints them.
+
+The rest-memory ladder is shared: `src/ui/restsmoke.rs` (`AXYS_REST_SMOKE=1`)
+opens nothing but `axys://resources` and reports idle, then 1 / 5 / 10 / 20
+tabs, with the same code on both branches. `.github/rest-smoke-windows.sh`
+runs it on the packaged exe with an isolated profile. Measured private commit
+over three runs: idle 142620–153160 KiB; 1 tab 142620–153164 KiB; 5 tabs
+286520–298224 KiB; 10 tabs 455076–466236 KiB; 20 tabs 803180–812620 KiB.
+Servo renders in-process and creates one engine view per tab, so private commit
+grows by roughly 34 MiB per tab. The script's ceilings (180 / 180 / 360 / 560 /
+960 MiB) sit 20–25% above the measured maxima, require `opened=1`, the expected
+tab count and `web=0` at every rung, and require the process to exit by itself.
+The Linux `rest-smoke.sh` keeps its measured 160 MiB idle PSS bound and runs
+the same ladder for tab counts, `opened=1`, `web=0` and readable memory.
 
 The one design decision that decides whether memory works: **the delegate must
 not own the window state**. `AppState` owns the `WebView`, the `WebView` owns
@@ -514,8 +527,10 @@ the release build. Added on `windows`:
    is ~25 minutes, a cached one ~4.
 3. Windows memory smoke: **done** for the `mem-smoke` schedule — private
    commit read through `PROCESS_MEMORY_COUNTERS_EX` and judged as a ratio, with
-   thresholds measured on the packaged build (§6). The `rest-smoke` tab ladder
-   (1 / 5 / 10 / 20 tabs) is still Linux-only.
+   thresholds measured on the packaged build (§6). The shared `rest-smoke` tab
+   ladder (idle, then 1 / 5 / 10 / 20 tabs) is also **done**: the packaged
+   exe's `AXYS_REST_SMOKE` run is gated on private-commit ceilings measured on
+   that build (§6), and the Linux `rest-smoke.sh` runs the same ladder.
 4. A sync check: shared modules must hash identically on `main` and `windows`;
    a divergence fails the job instead of being discovered at port time.
 

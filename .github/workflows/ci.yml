@@ -370,3 +370,11 @@ jobs:
         shell: bash
         timeout-minutes: 20
         run: bash .github/mem-smoke-windows.sh
+
+      # Same ladder as the Linux rest smoke (`AXYS_REST_SMOKE`): idle, then
+      # 1 / 5 / 10 / 20 tabs of axys://resources, judged against private-commit
+      # bounds measured on this packaged build.
+      - name: Rest memory ladder (packaged exe, Servo backend)
+        shell: bash
+        timeout-minutes: 10
+        run: bash .github/rest-smoke-windows.sh

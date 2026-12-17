@@ -67,7 +67,9 @@ fn loaded_count(tabs: &Rc<RefCell<Vec<Tab>>>, ids: &[usize]) -> usize {
         .iter()
         .filter(|tab| ids.contains(&tab.id))
         .filter(|tab| {
-            !tab.web_view.is_loading() && tab.web_view.title().as_deref() == Some(READY_TITLE)
+            tab.web_view.as_ref().is_some_and(|view| {
+                !view.is_loading() && view.title().as_deref() == Some(READY_TITLE)
+            })
         })
         .count()
 }
@@ -76,7 +78,7 @@ fn view_of(tabs: &Rc<RefCell<Vec<Tab>>>, id: usize) -> Option<View> {
     tabs.borrow()
         .iter()
         .find(|tab| tab.id == id)
-        .map(|tab| tab.web_view.clone())
+        .and_then(|tab| tab.web_view.clone())
 }
 
 fn freed_count(weaks: &[WeakView]) -> usize {
