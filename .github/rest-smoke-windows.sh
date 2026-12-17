@@ -68,11 +68,14 @@ trap cleanup EXIT
 # First-run profile in a throwaway directory; forward-slash drive paths are
 # what the native loader accepts without escaping.
 loaders=$(cygpath -m "$dir/lib/gdk-pixbuf-2.0/2.10.0/loaders")
+config_home=$(cygpath -m "$WORK/config")
+data_home=$(cygpath -m "$WORK/data")
+cache_home=$(cygpath -m "$WORK/cache")
 export PATH="$dir:$PATH"
 export GDK_PIXBUF_MODULEDIR="$loaders"
-export XDG_CONFIG_HOME="$(cygpath -m "$WORK/config")"
-export XDG_DATA_HOME="$(cygpath -m "$WORK/data")"
-export XDG_CACHE_HOME="$(cygpath -m "$WORK/cache")"
+export XDG_CONFIG_HOME="$config_home"
+export XDG_DATA_HOME="$data_home"
+export XDG_CACHE_HOME="$cache_home"
 export AXYS_REST_SMOKE=1
 
 # The self-test settles 2 s per rung plus 2 s at startup/idle; 240 s is a
