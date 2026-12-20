@@ -182,10 +182,15 @@ pub struct FindOutcome {
 /// closes the bar or switches tab, not whenever the handle finally drops.
 ///
 /// [`disconnect`]: Subscription::disconnect
+///
+/// Only the WebKit backend disconnects through a subscription; the Servo
+/// backend keeps a page's handlers until the page is dropped.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 pub struct Subscription {
     disconnect: Option<Box<dyn FnOnce()>>,
 }
 
+#[cfg_attr(target_os = "windows", allow(dead_code))]
 impl Subscription {
     pub fn new(disconnect: Box<dyn FnOnce()>) -> Self {
         Self {

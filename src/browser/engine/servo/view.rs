@@ -36,8 +36,7 @@ use url::Url;
 use super::BrowserEngine;
 use crate::browser::engine::shared;
 use crate::browser::engine::types::{
-    AuthPrompt, FindOutcome, FindRequest, LoadState, MenuItem, Subscription, Unsupported,
-    ViewConfig,
+    AuthPrompt, FindOutcome, FindRequest, LoadState, MenuItem, Unsupported, ViewConfig,
 };
 
 /// Size the software context starts at, before the widget's first allocation.
@@ -297,6 +296,35 @@ impl View {
         );
     }
 
+    /// Reads the page's scroll offset in CSS pixels, as `"x,y"` from script.
+    pub fn scroll_position(&self, done: impl FnOnce(f64, f64) + 'static) {
+        let Some(webview) = self.inner.webview() else {
+            done(0.0, 0.0);
+
+            return;
+        };
+
+        let pending: ScrollSink = Rc::new(RefCell::new(Some(Box::new(done))));
+
+        webview.evaluate_javascript(SCROLL_POSITION_SCRIPT, move |result| {
+            let (x, y) = match result {
+                Ok(JSValue::String(text)) => crate::browser::engine::shared::parse_scroll(&text),
+                _ => (0.0, 0.0),
+            };
+
+            if let Some(done) = pending.borrow_mut().take() {
+                done(x, y);
+            }
+        });
+    }
+
+    /// Scrolls the page to a position in CSS pixels.
+    pub fn scroll_to(&self, x: f64, y: f64) {
+        if let Some(webview) = self.inner.webview() {
+            webview.evaluate_javascript(scroll_to_script(x, y), |_| {});
+        }
+    }
+
     // Page-scoped tools ----------------------------------------------------
 
     /// Printing needs a print backend Servo 0.7 does not embed.
@@ -333,32 +361,66 @@ impl View {
 
     // Signals --------------------------------------------------------------
 
-    pub fn on_load(&self, f: impl Fn(LoadState) + 'static) -> Subscription {
+    // Handlers stay registered for as long as the page lives, like the
+    // WebKit signals: a page can have more than one listener per event (the
+    // window registers two `on_load` and two `on_title_changed` calls).
+    pub fn on_load(&self, f: impl Fn(LoadState) + 'static) {
         self.inner
-            .store_hook::<dyn Fn(LoadState)>(|hooks| &mut hooks.load, Rc::new(f))
+            .store_hook::<dyn Fn(LoadState)>(|hooks| &mut hooks.load, Rc::new(f));
     }
 
-    pub fn on_uri_changed(&self, f: impl Fn(Option<&str>) + 'static) -> Subscription {
+    pub fn on_uri_changed(&self, f: impl Fn(Option<&str>) + 'static) {
         self.inner
-            .store_hook::<dyn Fn(Option<&str>)>(|hooks| &mut hooks.uri, Rc::new(f))
+            .store_hook::<dyn Fn(Option<&str>)>(|hooks| &mut hooks.uri, Rc::new(f));
     }
 
-    pub fn on_title_changed(&self, f: impl Fn(Option<&str>) + 'static) -> Subscription {
+    pub fn on_title_changed(&self, f: impl Fn(Option<&str>) + 'static) {
         self.inner
-            .store_hook::<dyn Fn(Option<&str>)>(|hooks| &mut hooks.title, Rc::new(f))
+            .store_hook::<dyn Fn(Option<&str>)>(|hooks| &mut hooks.title, Rc::new(f));
     }
 
-    pub fn on_loading_changed(&self, f: impl Fn(bool) + 'static) -> Subscription {
+    pub fn on_loading_changed(&self, f: impl Fn(bool) + 'static) {
         self.inner
-            .store_hook::<dyn Fn(bool)>(|hooks| &mut hooks.loading, Rc::new(f))
+            .store_hook::<dyn Fn(bool)>(|hooks| &mut hooks.loading, Rc::new(f));
     }
 
     /// Asks the interface which extra entries the page's context menu should
     /// carry. Servo's own entries (back, forward, copy, paste, …) come from the
     /// engine; the callback's are appended.
-    pub fn on_context_menu(&self, f: impl Fn() -> Vec<MenuItem> + 'static) -> Subscription {
+    pub fn on_context_menu(&self, f: impl Fn() -> Vec<MenuItem> + 'static) {
         self.inner
-            .store_hook::<dyn Fn() -> Vec<MenuItem>>(|hooks| &mut hooks.context_menu, Rc::new(f))
+            .store_hook::<dyn Fn() -> Vec<MenuItem>>(|hooks| &mut hooks.context_menu, Rc::new(f));
+    }
+
+    /// Sends a right-button click at widget-relative coordinates. The window's
+    /// gesture tracker withholds right presses over the page until release so
+    /// Servo's menu cannot grab a drag; a short click then calls this to open
+    /// Servo's normal context menu.
+    pub fn context_click(&self, x: f64, y: f64) {
+        self.inner.pointer.set((x, y));
+
+        self.inner.picture.grab_focus();
+
+        if let Some(webview) = self.inner.webview() {
+            webview.set_focused(true);
+        }
+
+        let point = self.inner.point();
+
+        self.inner
+            .send(InputEvent::MouseMove(MouseMoveEvent::new(point)));
+        self.inner
+            .send(InputEvent::MouseButton(MouseButtonEvent::new(
+                MouseButtonAction::Down,
+                MouseButton::Secondary,
+                point,
+            )));
+        self.inner
+            .send(InputEvent::MouseButton(MouseButtonEvent::new(
+                MouseButtonAction::Up,
+                MouseButton::Secondary,
+                point,
+            )));
     }
 
     // Input ----------------------------------------------------------------
@@ -534,38 +596,23 @@ impl WeakView {
 
 /// Where a page's source is delivered once it has been read.
 type SourceSink = Rc<RefCell<Option<Box<dyn FnOnce(String)>>>>;
+type ScrollSink = Rc<RefCell<Option<Box<dyn FnOnce(f64, f64)>>>>;
 
-/// A callback plus its "disconnected" flag.
+/// A callback owned by the page.
 ///
-/// The WebKit backend disconnects real signals. Servo reports everything
-/// through one delegate, so disconnecting means this backend stops delivering:
-/// the flag is shared with the [`Subscription`] the interface holds, and the
-/// emitter checks it before calling.
+/// Servo reports everything through one delegate, so a handler lives as long
+/// as the page does (all callbacks are dropped with [`Hooks`]).
 struct Hook<T: ?Sized> {
     callback: Rc<T>,
-    live: Rc<Cell<bool>>,
 }
 
 impl<T: ?Sized> Hook<T> {
     fn new(callback: Rc<T>) -> Self {
-        Self {
-            callback,
-            live: Rc::new(Cell::new(true)),
-        }
+        Self { callback }
     }
 
-    fn subscription(&self) -> Subscription {
-        let live = self.live.clone();
-
-        Subscription::new(Box::new(move || live.set(false)))
-    }
-
-    fn get(&self) -> Option<Rc<T>> {
-        if self.live.get() {
-            Some(self.callback.clone())
-        } else {
-            None
-        }
+    fn get(&self) -> Rc<T> {
+        self.callback.clone()
     }
 }
 
@@ -581,11 +628,11 @@ type AuthCallback = Rc<dyn Fn(&View, AuthPrompt)>;
 /// Everything the interface registered on a page.
 #[derive(Default)]
 struct Hooks {
-    load: Option<Hook<dyn Fn(LoadState)>>,
-    uri: Option<UriHook>,
-    title: Option<UriHook>,
-    loading: Option<Hook<dyn Fn(bool)>>,
-    context_menu: Option<Hook<dyn Fn() -> Vec<MenuItem>>>,
+    load: Vec<Hook<dyn Fn(LoadState)>>,
+    uri: Vec<UriHook>,
+    title: Vec<UriHook>,
+    loading: Vec<Hook<dyn Fn(bool)>>,
+    context_menu: Vec<Hook<dyn Fn() -> Vec<MenuItem>>>,
     notification: Option<Hook<dyn Fn(String, String)>>,
     authenticate: Option<AuthHook>,
 }
@@ -695,76 +742,51 @@ impl ViewInner {
         }
     }
 
-    /// Registers a hook and hands back the subscription that disconnects it.
+    /// Registers a hook. It stays for as long as the page lives.
     fn store_hook<T: ?Sized>(
         &self,
-        slot: impl FnOnce(&mut Hooks) -> &mut Option<Hook<T>>,
+        slot: impl FnOnce(&mut Hooks) -> &mut Vec<Hook<T>>,
         callback: Rc<T>,
-    ) -> Subscription {
-        let hook = Hook::new(callback);
-        let subscription = hook.subscription();
-
-        *slot(&mut self.hooks.borrow_mut()) = Some(hook);
-
-        subscription
+    ) {
+        slot(&mut self.hooks.borrow_mut()).push(Hook::new(callback));
     }
 
     // Callbacks raised by the delegate ------------------------------------
 
     fn emit_load(self: &Rc<Self>, state: LoadState) {
-        let callback = self
-            .hooks
-            .borrow()
-            .load
-            .as_ref()
-            .and_then(|hook| hook.get());
+        let callbacks: Vec<_> = self.hooks.borrow().load.iter().map(Hook::get).collect();
 
-        if let Some(callback) = callback {
+        for callback in callbacks {
             callback(state);
         }
     }
 
     fn emit_uri(self: &Rc<Self>, uri: Option<&str>) {
-        let callback = self.hooks.borrow().uri.as_ref().and_then(|hook| hook.get());
+        let callbacks: Vec<_> = self.hooks.borrow().uri.iter().map(Hook::get).collect();
 
-        if let Some(callback) = callback {
+        for callback in callbacks {
             callback(uri);
         }
     }
 
     fn emit_title(self: &Rc<Self>, title: Option<&str>) {
-        let callback = self
-            .hooks
-            .borrow()
-            .title
-            .as_ref()
-            .and_then(|hook| hook.get());
+        let callbacks: Vec<_> = self.hooks.borrow().title.iter().map(Hook::get).collect();
 
-        if let Some(callback) = callback {
+        for callback in callbacks {
             callback(title);
         }
     }
 
     fn emit_loading(self: &Rc<Self>, loading: bool) {
-        let callback = self
-            .hooks
-            .borrow()
-            .loading
-            .as_ref()
-            .and_then(|hook| hook.get());
+        let callbacks: Vec<_> = self.hooks.borrow().loading.iter().map(Hook::get).collect();
 
-        if let Some(callback) = callback {
+        for callback in callbacks {
             callback(loading);
         }
     }
 
     fn emit_authenticate(self: &Rc<Self>, prompt: AuthPrompt) {
-        let callback = self
-            .hooks
-            .borrow()
-            .authenticate
-            .as_ref()
-            .and_then(|hook| hook.get());
+        let callback = self.hooks.borrow().authenticate.as_ref().map(Hook::get);
 
         // With no prompt registered the request is dropped, which cancels it:
         // exactly what the seam promises for a request nobody claims.
@@ -949,14 +971,15 @@ impl ViewInner {
 
         // The interface's own entries (view source, …), appended exactly as the
         // WebKit backend appends them to the engine's menu.
-        let extra = self
+        let extras: Vec<_> = self
             .hooks
             .borrow()
             .context_menu
-            .as_ref()
-            .and_then(|hook| hook.get());
+            .iter()
+            .map(Hook::get)
+            .collect();
 
-        let entries = extra.map(|callback| callback()).unwrap_or_default();
+        let entries: Vec<MenuItem> = extras.iter().flat_map(|callback| callback()).collect();
 
         if !entries.is_empty() {
             content.append(&gtk::Separator::new(gtk::Orientation::Horizontal));
@@ -1234,12 +1257,7 @@ impl WebViewDelegate for Delegate {
 
     fn show_notification(&self, _webview: WebView, notification: Notification) {
         if let Some(inner) = self.upgrade() {
-            let callback = inner
-                .hooks
-                .borrow()
-                .notification
-                .as_ref()
-                .and_then(|hook| hook.get());
+            let callback = inner.hooks.borrow().notification.as_ref().map(Hook::get);
 
             if let Some(callback) = callback {
                 callback(notification.title, notification.body);
@@ -1313,6 +1331,17 @@ fn servo_modifiers(state: gdk::ModifierType) -> Modifiers {
     );
 
     modifiers
+}
+
+/// Returns the page's scroll offset as `"x,y"`. Works whether the engine
+/// scrolls `document.scrollingElement`, `documentElement` or `body`.
+const SCROLL_POSITION_SCRIPT: &str = "(function(){var e=document.scrollingElement||document.documentElement||document.body;return (window.scrollX||(e?e.scrollLeft:0)) + ',' + (window.scrollY||(e?e.scrollTop:0));})()";
+
+/// A script that scrolls the page to `(x, y)` in CSS pixels.
+fn scroll_to_script(x: f64, y: f64) -> String {
+    format!(
+        "(function(){{var x={x},y={y};window.scrollTo(x,y);var e=document.scrollingElement||document.documentElement;if(e){{e.scrollLeft=x;e.scrollTop=y;}}if(document.body){{document.body.scrollLeft=x;document.body.scrollTop=y;}}}})()"
+    )
 }
 
 /// The named keys a browser page actually uses (form controls, scrolling,

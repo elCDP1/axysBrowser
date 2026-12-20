@@ -59,14 +59,17 @@ Rust with GTK4 — WebKitGTK 6 on Linux, Servo on Windows.
 - Permission answers stay bound to the origin that asked: navigating while the
   prompt is open cancels the grant, and nothing is remembered for the new page
 - Mouse gestures (Settings → Mouse gestures, on by default): right-button drag
-  left Back, right Forward, down Close tab, up Reload. Short right-clicks are
-  left alone so context menus still work.
+  left Back, right Forward, down Close tab, up Reload. A drag claims the
+  sequence only after 60 px, closes any context menu opened on press and runs
+  the action; short right-clicks leave the native context menu untouched.
 - Tab unloading: inactive tabs can be suspended, dropping their engine view and
   showing a themed "Tab suspended. Click to reload." placeholder; clicking it
-  recreates the view at the saved URL. The active tab and tabs playing audio
-  are never unloaded. Configure automatic unloading in Settings (Off / 5 / 15 /
-  30 / 60 minutes, default 15), or suspend one tab or all inactive tabs from
-  `axys://resources` (Suspend / Free memory now).
+  recreates the view and restores the URL, title, zoom level, page scroll
+  position and back/forward history. The active tab and tabs playing audio are
+  never unloaded. Configure
+  automatic unloading in Settings (Off / 5 / 15 / 30 / 60 minutes, default 15),
+  or suspend one tab or all inactive tabs from `axys://resources` (Suspend /
+  Free memory now).
 - Settings also store a global memory limit (Off / 512 / 1024 / 2048 / 4096
   MiB) for the memory tools; it is not enforced yet.
 - Tracking prevention (WebKit ITP) and cookie policy settings
@@ -232,6 +235,8 @@ xvfb-run -a bash .github/mem-smoke.sh    # open/close tabs, assert WebViews free
 xvfb-run -a bash .github/rest-smoke.sh   # idle memory with one internal page (plus the AXYS_REST_SMOKE ladder)
 xvfb-run -a bash .github/mhtml-smoke.sh  # export a page to MHTML and inspect it
 xvfb-run -a bash .github/history-smoke.sh # a visit reaches history.toml on exit
+xvfb-run -a bash .github/suspend-smoke.sh # suspend/reactivate restores URL, history, zoom and scroll
+xvfb-run -a bash .github/gesture-smoke.sh # right-drag Back/Forward/Reload/Close tab and native context menu
 ```
 
 On Windows the same formatting, check, Clippy and test commands run against the
@@ -245,6 +250,15 @@ commit their pages added, and the process then ended on its own.
 Linux (idle, then 1 / 5 / 10 / 20 tabs of `axys://resources`) on the packaged
 exe and judges each rung's private commit against bounds measured on that
 build (docs/porting/windows-servo.md, section 6).
+`.github/suspend-smoke-windows.sh` runs the shared `AXYS_SUSPEND_SMOKE`
+self-test on the packaged exe: it suspends and reactivates a tab and checks
+that the URL, title, zoom, scroll position and history survive, including
+real Back/Forward navigation after reactivation. `.github/gesture-smoke-windows.sh`
+drives the packaged exe with native mouse input (`SetCursorPos` +
+`mouse_event`) and checks the short right-click menu and all four drag
+ directions, mirroring the Linux gesture smoke. It runs on the active desktop
+ (required for injected input); `AXYS_GESTURE_ISOLATED=1` tries a private
+ desktop instead, which never moves the user's pointer.
 
 CI runs formatting, build, tests and Clippy on stable and on the declared
 Rust 1.92 MSRV, plus ShellCheck and actionlint; on `windows` it also runs the
@@ -294,6 +308,19 @@ and then requires `history.toml` to hold exactly that visit, with the page's
 own title and owner-only permissions (0600 file, 0700 directory). The unit
 tests call the manager directly; only this proves the shutdown flush that
 writes the last visits still runs.
+
+`suspend-smoke.sh` drives the shared `AXYS_SUSPEND_SMOKE` self-test: it
+navigates a tab through A, B and C, scrolls page C, suspends it while a
+second tab is active, reactivates it, walks Back/Back/Forward/Forward through
+the restored history, repeats the cycle, then closes the tab and the window.
+It requires the URL, title, zoom, scroll offset, history stack/cursor and view
+destruction to survive each cycle. `gesture-smoke.sh` drives the real window
+with xdotool under Xvfb: a right-button drag left navigates Back, right goes
+Forward, up reloads, down closes the tab, and a short right-click opens the
+native context menu and its Reload entry reloads the page without triggering
+any gesture (the drags must close the menu instead of leaving it grabbing
+input). The threshold and unclaimed click logic also have unit tests in
+`src/ui/gestures.rs`.
 
 The strict variants need a host where `bwrap` can create and configure
 user and network namespaces. Ubuntu 24.04 gates that behind AppArmor;

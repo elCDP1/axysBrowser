@@ -49,6 +49,24 @@ pub(crate) fn external_needs_confirmation(uri: &str) -> bool {
     !matches!(scheme.as_str(), "mailto" | "tel" | "sms")
 }
 
+/// Parses the `"scrollX,scrollY"` string the engine script returns into CSS
+/// pixel offsets. Missing or malformed parts are treated as zero.
+pub(crate) fn parse_scroll(text: &str) -> (f64, f64) {
+    let mut parts = text.split(',');
+    let x = parts
+        .next()
+        .and_then(|part| part.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+    let y = parts
+        .next()
+        .and_then(|part| part.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+
+    (x, y)
+}
+
 /// Trims a long URI for a dialog, on a character boundary.
 pub(crate) fn shorten_for_dialog(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
@@ -335,6 +353,16 @@ mod tests {
         assert!(literal.contains("u0026"));
         assert!(literal.contains("u2028"));
         assert!(!literal.contains('\u{2028}'), "a raw separator breaks JS");
+    }
+
+    #[test]
+    fn scroll_text_parses_offsets_and_defaults_bad_input_to_zero() {
+        assert_eq!(super::parse_scroll("12,340"), (12.0, 340.0));
+        assert_eq!(super::parse_scroll("0,0"), (0.0, 0.0));
+        assert_eq!(super::parse_scroll("12.5, 340.25"), (12.5, 340.25));
+        assert_eq!(super::parse_scroll("",), (0.0, 0.0));
+        assert_eq!(super::parse_scroll("garbage"), (0.0, 0.0));
+        assert_eq!(super::parse_scroll("5,NaN"), (5.0, 0.0));
     }
 
     /// Minimal decoder for the tests above: `%XX` back to bytes.

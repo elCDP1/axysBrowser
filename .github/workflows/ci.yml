@@ -138,8 +138,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install GTK4 / WebKitGTK / Xvfb
-        run: bash .github/install-deps.sh xvfb bubblewrap
+      - name: Install GTK4 / WebKitGTK / Xvfb / xdotool
+        run: bash .github/install-deps.sh xvfb bubblewrap xdotool
 
       - name: Enable WebKit sandbox namespaces
         run: bash .github/enable-sandbox.sh
@@ -161,6 +161,12 @@ jobs:
 
       - name: History persistence under Xvfb
         run: xvfb-run -a bash .github/history-smoke.sh
+
+      - name: Suspend/reactivate under Xvfb
+        run: xvfb-run -a bash .github/suspend-smoke.sh
+
+      - name: Mouse gestures and context menu under Xvfb
+        run: xvfb-run -a bash .github/gesture-smoke.sh
 
       - name: Memory smoke under Xvfb
         run: xvfb-run -a bash .github/mem-smoke.sh
@@ -378,3 +384,17 @@ jobs:
         shell: bash
         timeout-minutes: 10
         run: bash .github/rest-smoke-windows.sh
+
+      # Suspend a tab, reactivate it and walk its restored history; packaged
+      # Servo build, same self-test as the Linux smoke.
+      - name: Suspend/reactivate (packaged exe, Servo backend)
+        shell: bash
+        timeout-minutes: 10
+        run: bash .github/suspend-smoke-windows.sh
+
+      # Right-button gestures and Servo's context menu with native mouse
+      # injection (SetCursorPos + mouse_event) on the packaged exe.
+      - name: Mouse gestures and context menu (packaged exe, Servo backend)
+        shell: bash
+        timeout-minutes: 10
+        run: bash .github/gesture-smoke-windows.sh

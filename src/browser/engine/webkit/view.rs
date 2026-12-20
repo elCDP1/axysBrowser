@@ -205,6 +205,40 @@ impl View {
         }
     }
 
+    /// Reads the page's scroll offset in CSS pixels, as `"x,y"` from script.
+    pub fn scroll_position(&self, done: impl FnOnce(f64, f64) + 'static) {
+        let pending: ScrollSink = Rc::new(RefCell::new(Some(Box::new(done))));
+        let inner = self.inner.clone();
+
+        inner.evaluate_javascript(
+            SCROLL_POSITION_SCRIPT,
+            None,
+            None,
+            gio::Cancellable::NONE,
+            move |result| {
+                let (x, y) = match result {
+                    Ok(value) => crate::browser::engine::shared::parse_scroll(&value.to_str()),
+                    Err(_) => (0.0, 0.0),
+                };
+
+                if let Some(done) = pending.borrow_mut().take() {
+                    done(x, y);
+                }
+            },
+        );
+    }
+
+    /// Scrolls the page to a position in CSS pixels.
+    pub fn scroll_to(&self, x: f64, y: f64) {
+        self.inner.evaluate_javascript(
+            &scroll_to_script(x, y),
+            None,
+            None,
+            gio::Cancellable::NONE,
+            |_| {},
+        );
+    }
+
     // Page-scoped tools ----------------------------------------------------
 
     pub fn print(&self, parent: Option<&gtk::ApplicationWindow>) -> Result<(), Unsupported> {
@@ -433,7 +467,19 @@ fn load_state(event: webkit6::LoadEvent) -> Option<LoadState> {
 }
 
 /// Where a page's source is delivered once it has been read.
+/// Returns the page's scroll offset as `"x,y"`. Works whether the engine
+/// scrolls `document.scrollingElement`, `documentElement` or `body`.
+const SCROLL_POSITION_SCRIPT: &str = "(function(){var e=document.scrollingElement||document.documentElement||document.body;return (window.scrollX||(e?e.scrollLeft:0)) + ',' + (window.scrollY||(e?e.scrollTop:0));})()";
+
+/// A script that scrolls the page to `(x, y)` in CSS pixels.
+fn scroll_to_script(x: f64, y: f64) -> String {
+    format!(
+        "(function(){{var x={x},y={y};window.scrollTo(x,y);var e=document.scrollingElement||document.documentElement;if(e){{e.scrollLeft=x;e.scrollTop=y;}}if(document.body){{document.body.scrollLeft=x;document.body.scrollTop=y;}}}})()"
+    )
+}
+
 type SourceSink = Rc<RefCell<Option<Box<dyn FnOnce(String)>>>>;
+type ScrollSink = Rc<RefCell<Option<Box<dyn FnOnce(f64, f64)>>>>;
 
 /// The result a search is waiting for: the query it was asked for and where
 /// to send the answer.

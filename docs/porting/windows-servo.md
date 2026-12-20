@@ -364,6 +364,31 @@ tab count and `web=0` at every rung, and require the process to exit by itself.
 The Linux `rest-smoke.sh` keeps its measured 160 MiB idle PSS bound and runs
 the same ladder for tab counts, `opened=1`, `web=0` and readable memory.
 
+The suspend/reactivate self-test is shared too: `src/ui/suspendsmoke.rs`
+(`AXYS_SUSPEND_SMOKE=1`) navigates A -> B -> C, scrolls page C, changes zoom,
+suspends the tab while another tab is active, reactivates it, checks that URL,
+title, zoom, scroll offset and the history stack/cursor come back, walks
+Back/Back/Forward/Forward, repeats the cycle, then closes the tab and the
+window and checks no view is retained. Scroll save/restore uses
+`View::scroll_position`/`View::scroll_to` on both engines; WebKit reads the
+offset before suspending and Servo evaluates the same script, and the saved
+offset is applied once the recreated view reports a finished load.
+`.github/suspend-smoke.sh` runs it on Linux and
+`.github/suspend-smoke-windows.sh` runs it on the packaged Windows exe. Mouse
+gestures share the same `EventControllerLegacy` tracker in
+`src/ui/gestures.rs`: the drag claims the sequence only after 60 px. Linux
+lets WebKit open its native context menu on press and attaches the tracker to
+that popover so a drag closes it and runs the action; Windows withholds the
+right press over the Servo view, sends a synthetic right click
+(`View::context_click`) on release for a short click, and lets the drag run
+otherwise. `.github/gesture-smoke.sh` exercises the real Linux window with
+xdotool (Back, Forward, Reload and Close-tab drags plus native context menu
+Reload); `.github/gesture-smoke-windows.sh` drives the packaged Windows exe
+with native mouse input (`SetCursorPos` + `mouse_event`) on the active
+desktop (required for injected input; `AXYS_GESTURE_ISOLATED=1` tries a
+private desktop instead) and checks Servo's context menu and the same four
+drag directions.
+
 The one design decision that decides whether memory works: **the delegate must
 not own the window state**. `AppState` owns the `WebView`, the `WebView` owns
 its delegate, so a strong reference from delegate to state is a cycle that

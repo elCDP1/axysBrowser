@@ -414,8 +414,8 @@ call sites have to arrive together.
    could reach the interface.
 
 At every step: the unit suite is the Linux regression net, and the smokes in
-CI (`gui-smoke`, `mem-smoke`, `mhtml-smoke`, `history-smoke`, `rest-smoke`)
-cover the behaviour unit tests cannot.
+CI (`gui-smoke`, `mem-smoke`, `mhtml-smoke`, `history-smoke`, `rest-smoke`,
+`suspend-smoke`, `gesture-smoke`) cover the behaviour unit tests cannot.
 
 ## 6. Tests the seam makes possible
 
@@ -478,7 +478,12 @@ report). The shared `AXYS_REST_SMOKE` tab ladder (`src/ui/restsmoke.rs`:
 idle, then 1 / 5 / 10 / 20 tabs of `axys://resources`) runs on both branches;
 `.github/rest-smoke-windows.sh` judges the packaged exe against private-commit
 ceilings measured on it (§6), while `.github/rest-smoke.sh` keeps the Linux
-idle PSS bound and runs the same ladder for tab counts and load flags.
+idle PSS bound and runs the same ladder for tab counts and load flags. The
+shared `AXYS_SUSPEND_SMOKE` self-test (`src/ui/suspendsmoke.rs`) checks
+URL/title/zoom/scroll/history restoration across suspend/reactivate on both
+platforms, including Back/Forward after reactivation, and closes the tab and
+window to check no view is retained. Scroll offsets travel through
+`View::scroll_position`/`View::scroll_to` on the seam.
 
 Four places where the plan and the real API disagreed, and what was done:
 
