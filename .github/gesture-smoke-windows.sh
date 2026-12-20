@@ -33,7 +33,7 @@ SERVER_LOG=$WORK/server.log
 SERVER_PID=""
 
 cleanup() {
-    local pid winpid
+    local winpid
 
     if [ -n "$SERVER_PID" ]; then
         winpid=$(cat "/proc/$SERVER_PID/winpid" 2>/dev/null) || winpid=""
@@ -99,9 +99,12 @@ fi
 loaders=$(cygpath -m "$dir/lib/gdk-pixbuf-2.0/2.10.0/loaders")
 export PATH="$dir:$PATH"
 export GDK_PIXBUF_MODULEDIR="$loaders"
-export XDG_CONFIG_HOME="$(cygpath -m "$WORK/config")"
-export XDG_DATA_HOME="$(cygpath -m "$WORK/data")"
-export XDG_CACHE_HOME="$(cygpath -m "$WORK/cache")"
+config_home=$(cygpath -m "$WORK/config")
+data_home=$(cygpath -m "$WORK/data")
+cache_home=$(cygpath -m "$WORK/cache")
+export XDG_CONFIG_HOME="$config_home"
+export XDG_DATA_HOME="$data_home"
+export XDG_CACHE_HOME="$cache_home"
 
 python "$root/.github/gesture-smoke-windows.py" \
     "$exe" "http://127.0.0.1:$PORT/" "$LOG" "$SERVER_LOG"
