@@ -13,6 +13,7 @@ pub mod navigation;
 pub mod restsmoke;
 pub mod shortcuts;
 pub mod spinner;
+pub mod suspendsmoke;
 pub mod tabs;
 pub mod toolbar;
 pub mod window;

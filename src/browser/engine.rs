@@ -2685,3 +2685,79 @@ mod tests {
         assert!(!BrowserEngine::verdict_applies_to(prompted, ""));
     }
 }
+
+/// Returns the page's scroll offset as `"x,y"`. Works whether the engine
+/// scrolls `document.scrollingElement`, `documentElement` or `body`.
+const SCROLL_POSITION_SCRIPT: &str = "(function(){var e=document.scrollingElement||document.documentElement||document.body;return (window.scrollX||(e?e.scrollLeft:0)) + ',' + (window.scrollY||(e?e.scrollTop:0));})()";
+
+/// A script that scrolls the page to `(x, y)` in CSS pixels.
+fn scroll_to_script(x: f64, y: f64) -> String {
+    format!(
+        "(function(){{var x={x},y={y};window.scrollTo(x,y);var e=document.scrollingElement||document.documentElement;if(e){{e.scrollLeft=x;e.scrollTop=y;}}if(document.body){{document.body.scrollLeft=x;document.body.scrollTop=y;}}}})()"
+    )
+}
+
+/// Reads a page's scroll offset in CSS pixels.
+pub(crate) fn scroll_position(view: &WebView, done: impl FnOnce(f64, f64) + 'static) {
+    type Sink = Rc<RefCell<Option<Box<dyn FnOnce(f64, f64)>>>>;
+
+    let pending: Sink = Rc::new(RefCell::new(Some(Box::new(done))));
+
+    view.evaluate_javascript(
+        SCROLL_POSITION_SCRIPT,
+        None,
+        None,
+        gtk::gio::Cancellable::NONE,
+        move |result| {
+            let (x, y) = match result {
+                Ok(value) => parse_scroll(&value.to_str()),
+                Err(_) => (0.0, 0.0),
+            };
+
+            if let Some(done) = pending.borrow_mut().take() {
+                done(x, y);
+            }
+        },
+    );
+}
+
+/// Scrolls a page to a position in CSS pixels.
+pub(crate) fn scroll_to(view: &WebView, x: f64, y: f64) {
+    view.evaluate_javascript(
+        &scroll_to_script(x, y),
+        None,
+        None,
+        gtk::gio::Cancellable::NONE,
+        |_| {},
+    );
+}
+
+/// Parses the `"scrollX,scrollY"` string returned by the engine script.
+fn parse_scroll(text: &str) -> (f64, f64) {
+    let mut parts = text.split(',');
+    let x = parts
+        .next()
+        .and_then(|part| part.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+    let y = parts
+        .next()
+        .and_then(|part| part.trim().parse::<f64>().ok())
+        .filter(|value| value.is_finite())
+        .unwrap_or(0.0);
+
+    (x, y)
+}
+
+#[cfg(test)]
+mod scroll_tests {
+    #[test]
+    fn scroll_text_parses_offsets_and_defaults_bad_input_to_zero() {
+        assert_eq!(super::parse_scroll("12,340"), (12.0, 340.0));
+        assert_eq!(super::parse_scroll("0,0"), (0.0, 0.0));
+        assert_eq!(super::parse_scroll("12.5, 340.25"), (12.5, 340.25));
+        assert_eq!(super::parse_scroll(""), (0.0, 0.0));
+        assert_eq!(super::parse_scroll("garbage"), (0.0, 0.0));
+        assert_eq!(super::parse_scroll("5,NaN"), (5.0, 0.0));
+    }
+}

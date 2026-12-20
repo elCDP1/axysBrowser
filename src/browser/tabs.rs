@@ -17,6 +17,22 @@ pub struct Tab {
     pub web_view: Option<WebView>,
     /// True while the tab has no engine view and shows the placeholder.
     pub is_suspended: bool,
+    /// Zoom level the page had when the tab was suspended; re-applied when its
+    /// engine view is recreated.
+    pub zoom_level: f64,
+    /// True after the engine view was recreated by reactivation: the fresh
+    /// view's native back/forward list starts at the restored URL, so history
+    /// navigation must use this tab's recorded history instead.
+    pub restored_history: bool,
+    /// Scroll offset (CSS pixels) captured when the tab was suspended.
+    pub scroll_x: f64,
+    pub scroll_y: f64,
+    /// True once the suspended view's scroll offset has been read and the
+    /// view has been torn down.
+    pub scroll_ready: bool,
+    /// Scroll offset to apply once the recreated view finishes loading; taken
+    /// on the first completed load so later navigations start at the top.
+    pub restore_scroll: Option<(f64, f64)>,
     /// When this tab was last the active tab (for automatic unloading).
     pub last_active: Instant,
     pub history: Vec<String>,
@@ -41,6 +57,12 @@ impl Tab {
             content,
             web_view: Some(web_view),
             is_suspended: false,
+            zoom_level: 1.0,
+            restored_history: false,
+            scroll_x: 0.0,
+            scroll_y: 0.0,
+            scroll_ready: true,
+            restore_scroll: None,
             last_active: Instant::now(),
             history: vec!["axys://newtab".to_string()],
             history_index: 0,
@@ -62,6 +84,12 @@ impl Tab {
     pub fn mark_reactivated(&mut self, view: WebView) {
         self.web_view = Some(view);
         self.is_suspended = false;
+        self.restored_history = true;
+        self.restore_scroll = if self.scroll_x > 0.0 || self.scroll_y > 0.0 {
+            Some((self.scroll_x, self.scroll_y))
+        } else {
+            None
+        };
         self.last_active = Instant::now();
     }
 
@@ -75,6 +103,13 @@ impl Tab {
 
     pub fn push_history(&mut self, uri: String) {
         push_history_in(&mut self.history, &mut self.history_index, uri);
+    }
+
+    /// Keeps the tab's back/forward stack in step with engine-driven URL
+    /// changes (links, redirects, pushState, native Back/Forward). Internal
+    /// pages are recorded by the navigation code instead.
+    pub fn sync_history(&mut self, uri: &str) {
+        sync_history_in(&mut self.history, &mut self.history_index, uri);
     }
 
     pub fn go_back(&mut self) -> Option<String> {
@@ -122,6 +157,48 @@ const MAX_TAB_HISTORY: usize = 100;
 /// Pushes a visited URI onto a back/forward stack, trimming the forward tail
 /// and bounding the total size. Split out from [`Tab::push_history`] so the
 /// cursor semantics can be unit-tested without constructing GTK widgets.
+fn is_web_uri(uri: &str) -> bool {
+    uri.starts_with("http://") || uri.starts_with("https://") || uri.starts_with("file://")
+}
+
+/// Records an engine-driven URL change. A URL matching the previous or next
+/// entry is a Back/Forward traversal (move the cursor, no duplicate); anything
+/// else is a new navigation and trims the forward tail like [`push_history_in`].
+fn sync_history_in(history: &mut Vec<String>, history_index: &mut usize, uri: &str) {
+    if !is_web_uri(uri) {
+        return;
+    }
+
+    if history
+        .get(*history_index)
+        .is_some_and(|entry| entry == uri)
+    {
+        return;
+    }
+
+    if *history_index > 0
+        && history
+            .get(*history_index - 1)
+            .is_some_and(|entry| entry == uri)
+    {
+        *history_index -= 1;
+
+        return;
+    }
+
+    if *history_index + 1 < history.len()
+        && history
+            .get(*history_index + 1)
+            .is_some_and(|entry| entry == uri)
+    {
+        *history_index += 1;
+
+        return;
+    }
+
+    push_history_in(history, history_index, uri.to_string());
+}
+
 fn push_history_in(history: &mut Vec<String>, history_index: &mut usize, uri: String) {
     // Compare against the entry under the cursor, not just the last one:
     // after going back, re-entering the *current* entry must not add a
@@ -202,6 +279,55 @@ mod tests {
 
         assert_eq!(history, vec!["a", "d"]);
         assert_eq!(index, 1);
+    }
+
+    #[test]
+    fn sync_records_new_pages_and_trims_the_forward_tail() {
+        let (mut history, mut index) = state(&["axys://newtab", "https://a"], 1);
+
+        sync_history_in(&mut history, &mut index, "https://b");
+
+        assert_eq!(history, vec!["axys://newtab", "https://a", "https://b"]);
+        assert_eq!(index, 2);
+
+        // Back in the stack, then a new page discards the forward entry.
+        sync_history_in(&mut history, &mut index, "https://a");
+        assert_eq!(index, 1);
+
+        sync_history_in(&mut history, &mut index, "https://c");
+        assert_eq!(history, vec!["axys://newtab", "https://a", "https://c"]);
+        assert_eq!(index, 2);
+    }
+
+    #[test]
+    fn sync_moves_the_cursor_on_native_back_and_forward() {
+        let (mut history, mut index) = state(&["https://a", "https://b", "https://c"], 2);
+
+        sync_history_in(&mut history, &mut index, "https://b");
+        assert_eq!(index, 1);
+        assert_eq!(history.len(), 3);
+
+        sync_history_in(&mut history, &mut index, "https://a");
+        assert_eq!(index, 0);
+
+        sync_history_in(&mut history, &mut index, "https://b");
+        assert_eq!(index, 1);
+
+        // Re-reporting the current entry is a no-op.
+        sync_history_in(&mut history, &mut index, "https://b");
+        assert_eq!(index, 1);
+        assert_eq!(history.len(), 3);
+    }
+
+    #[test]
+    fn sync_ignores_internal_and_blank_pages() {
+        let (mut history, mut index) = state(&["axys://newtab"], 0);
+
+        sync_history_in(&mut history, &mut index, "about:blank");
+        sync_history_in(&mut history, &mut index, "axys://resources");
+
+        assert_eq!(history, vec!["axys://newtab"]);
+        assert_eq!(index, 0);
     }
 
     #[test]
