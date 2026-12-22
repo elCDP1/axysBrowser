@@ -7,6 +7,9 @@ on:
     # the Windows backend must not be able to break the Linux line unnoticed.
     branches: [ main, windows ]
   pull_request:
+  # The sync workflow dispatches this workflow on sync/main-to-windows because
+  # a PR created with GITHUB_TOKEN does not trigger pull_request workflows.
+  workflow_dispatch:
   # Weekly run on an unchanged tree: new RustSec advisories and new lints in
   # the floating `stable` toolchain show up here instead of on a random push.
   schedule:
@@ -112,12 +115,16 @@ jobs:
       - name: Keep engine crates inside the engine seam
         run: python3 .github/check-engine-isolation.py
 
+      - name: Test the main-to-windows sync script
+        run: bash .github/test-sync-windows.sh
+
   ancestry:
     # A windows commit must contain the current main. The grace margin lets the
     # sync PR opened by sync-windows.yml be reviewed and merged without blocking
     # pushes immediately: only an unmerged main commit older than three days
     # fails the gate. See docs/branching.md.
     if: >-
+      github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'push' && github.ref == 'refs/heads/windows') ||
       (github.event_name == 'pull_request' && github.base_ref == 'windows')
     runs-on: ubuntu-24.04
