@@ -1,1 +1,14 @@
 *.sh text eol=lf
+
+# Platform-specific files: keep this branch's version when merging the other
+# branch. Requires `git config merge.ours.driver true`; see docs/branching.md.
+README.md merge=ours
+docs/porting/** merge=ours
+src/app/windows.rs merge=ours
+src/platform/windows.rs merge=ours
+src/browser/engine/servo.rs merge=ours
+src/browser/engine/servo/** merge=ours
+.cargo/audit.toml merge=ours
+poc/** merge=ours
+.github/*-windows.* merge=ours
+.github/workflows/windows-servo.yml merge=ours

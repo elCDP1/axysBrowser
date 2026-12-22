@@ -1,7 +1,7 @@
+use crate::browser::engine::View;
 use gtk::Stack;
 use std::rc::Rc;
 use std::time::Instant;
-use webkit6::WebView;
 
 /// Opens a tab; `None` = blank new tab, `Some(uri)` = starting page.
 /// Returns the new tab id.
@@ -14,7 +14,7 @@ pub struct Tab {
     pub content: Stack,
     /// `None` while the tab is suspended: its engine view was dropped to free
     /// the page's memory and is recreated on reactivation.
-    pub web_view: Option<WebView>,
+    pub web_view: Option<View>,
     /// True while the tab has no engine view and shows the placeholder.
     pub is_suspended: bool,
     /// Zoom level the page had when the tab was suspended; re-applied when its
@@ -49,7 +49,7 @@ pub struct Tab {
 }
 
 impl Tab {
-    pub fn new(id: usize, content: Stack, web_view: WebView) -> Self {
+    pub fn new(id: usize, content: Stack, web_view: View) -> Self {
         Self {
             id,
             title: rust_i18n::t!("app.new_tab").to_string(),
@@ -74,14 +74,14 @@ impl Tab {
 
     /// Drops the engine view and marks the tab suspended. The caller removes
     /// the view's widget from the tab's stack and shows the placeholder.
-    pub fn mark_suspended(&mut self) -> Option<WebView> {
+    pub fn mark_suspended(&mut self) -> Option<View> {
         self.is_suspended = true;
 
         self.web_view.take()
     }
 
     /// Installs a freshly created view and clears the suspended state.
-    pub fn mark_reactivated(&mut self, view: WebView) {
+    pub fn mark_reactivated(&mut self, view: View) {
         self.web_view = Some(view);
         self.is_suspended = false;
         self.restored_history = true;
