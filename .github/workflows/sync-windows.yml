@@ -36,9 +36,7 @@ jobs:
         run: |
           set -euo pipefail
 
-          git fetch --no-tags origin \
-            +refs/heads/main:refs/remotes/origin/main \
-            +refs/heads/windows:refs/remotes/origin/windows
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main +refs/heads/windows:refs/remotes/origin/windows
 
           if git merge-base --is-ancestor origin/main origin/windows; then
             echo "main is already contained in windows; no sync PR is needed."
@@ -78,9 +76,7 @@ jobs:
               echo "Resolve locally with a normal merge (\`git merge main\` on a branch based on \`windows\`), never with \`cherry-pick\`, and open a PR targeting \`windows\`."
             } > "$body_file"
 
-            existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 \
-              --json number,title --jq ".[] | select(.title == \"$conflict_title\") | .number" \
-              | head -n 1)
+            existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json number,title --jq ".[] | select(.title == \"$conflict_title\") | .number" | head -n 1)
 
             if [ -n "$existing" ]; then
               gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
@@ -104,15 +100,13 @@ jobs:
           The workflow checked that this merge has no conflicts. The usual Linux
           and Windows CI runs on the PR before merge.
           BODY
-          printf '\n\nSource main commit: `%s`.\n' "$MAIN_SHA" >> "$body_file"
+          echo "Source main commit: \`$MAIN_SHA\`." >> "$body_file"
 
-          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --base windows --head main --state open \
-            --json number --jq '.[0].number // empty')
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --base windows --head main --state open --json number --jq '.[0].number // empty')
 
           if [ -n "$existing" ]; then
             gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
             echo "Updated existing sync PR #$existing."
           else
-            gh pr create --repo "$GITHUB_REPOSITORY" --base windows --head main \
-              --title "Sync main into windows" --body-file "$body_file"
+            gh pr create --repo "$GITHUB_REPOSITORY" --base windows --head main --title "Sync main into windows" --body-file "$body_file"
           fi
