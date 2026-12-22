@@ -109,21 +109,55 @@ jobs:
           "$RUNNER_TEMP/actionlint" -color .github/workflows/*.yml
           shellcheck -S warning .github/*.sh
 
-      # The engine seam only holds while nothing outside `src/browser/engine`
-      # names the WebKit crate; this is step 8 of
-      # docs/porting/phase4-engine-api.md, and it is what keeps a later change
-      # from reaching for `webkit6` again in the interface.
-      - name: No engine types outside the seam
+      - name: Keep engine crates inside the engine seam
+        run: python3 .github/check-engine-isolation.py
+
+  ancestry:
+    # A windows commit must contain the current main. The grace margin lets the
+    # sync PR opened by sync-windows.yml be reviewed and merged without blocking
+    # pushes immediately: only an unmerged main commit older than three days
+    # fails the gate. See docs/branching.md.
+    if: >-
+      (github.event_name == 'push' && github.ref == 'refs/heads/windows') ||
+      (github.event_name == 'pull_request' && github.base_ref == 'windows')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - name: Check that origin/main is an ancestor of windows
         run: |
           set -euo pipefail
 
-          leaked=$(grep -rn --include=*.rs webkit6 src | grep -v '^src/browser/engine/' || true)
+          git fetch --no-tags origin             +refs/heads/main:refs/remotes/origin/main             +refs/heads/windows:refs/remotes/origin/windows
 
-          if [ -n "$leaked" ]; then
-            echo "::error::webkit6 appears outside src/browser/engine/: the interface must reach the engine only through browser::engine (docs/porting/phase4-engine-api.md, step 8)."
-            echo "$leaked"
-            exit 1
+          if git merge-base --is-ancestor origin/main HEAD; then
+            echo "origin/main is an ancestor of HEAD"
+            exit 0
           fi
+
+          oldest=$(git log --reverse --format=%ct HEAD..origin/main | head -n 1)
+
+          if [ -z "$oldest" ]; then
+            echo "origin/main has no commits missing from HEAD"
+            exit 0
+          fi
+
+          now=$(date +%s)
+          margin=$((3 * 24 * 60 * 60))
+          age=$((now - oldest))
+
+          if [ "$age" -le "$margin" ]; then
+            echo "origin/main is not merged yet, but the oldest missing commit is $((age / 3600))h old (grace margin: 72h)."
+            exit 0
+          fi
+
+          echo "::error::origin/main is not an ancestor of this windows commit, and its oldest unmerged commit is $((age / 86400)) days old (grace margin: 3 days). Merge main into windows through a PR; do not cherry-pick."
+          git log --oneline HEAD..origin/main
+          exit 1
 
   gui-smoke:
     runs-on: ubuntu-24.04

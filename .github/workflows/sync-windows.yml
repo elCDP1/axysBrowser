@@ -1,0 +1,112 @@
+name: Sync main into windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      pull-requests: write
+      issues: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Configure protected-file merge driver
+        run: git config merge.ours.driver true
+
+      - name: Open or update the sync PR, or report conflicts
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAIN_SHA: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+
+          git fetch --no-tags origin +refs/heads/main:refs/remotes/origin/main +refs/heads/windows:refs/remotes/origin/windows
+
+          if git merge-base --is-ancestor origin/main origin/windows; then
+            echo "main is already contained in windows; no sync PR is needed."
+            exit 0
+          fi
+
+          conflict_title="Sync conflict: main into windows"
+          merge_dir="$RUNNER_TEMP/sync-merge"
+          body_file="$RUNNER_TEMP/sync-pr-body.md"
+          rm -rf "$merge_dir"
+
+          git worktree add --detach "$merge_dir" origin/windows
+
+          set +e
+          git -C "$merge_dir" merge --no-commit --no-ff origin/main > "$RUNNER_TEMP/merge.log" 2>&1
+          merge_status=$?
+          set -e
+
+          if [ "$merge_status" -ne 0 ]; then
+            conflicted=$(git -C "$merge_dir" diff --name-only --diff-filter=U | sort -u)
+            git -C "$merge_dir" merge --abort >/dev/null 2>&1 || true
+            git worktree remove --force "$merge_dir" >/dev/null 2>&1 || true
+
+            if [ -z "$conflicted" ]; then
+              conflicted=$(cat "$RUNNER_TEMP/merge.log")
+            fi
+
+            {
+              echo "The automatic sync of \`main\` into \`windows\` stopped on merge conflicts after push \`$MAIN_SHA\`."
+              echo
+              echo "Conflicted files:"
+              echo
+              echo '```'
+              echo "$conflicted"
+              echo '```'
+              echo
+              echo "Resolve locally with a normal merge (\`git merge main\` on a branch based on \`windows\`), never with \`cherry-pick\`, and open a PR targeting \`windows\`."
+            } > "$body_file"
+
+            existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json number,title --jq ".[] | select(.title == \"$conflict_title\") | .number" | head -n 1)
+
+            if [ -n "$existing" ]; then
+              gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
+              echo "Updated existing conflict issue #$existing."
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$conflict_title" --body-file "$body_file"
+            fi
+
+            exit 0
+          fi
+
+          git -C "$merge_dir" merge --abort >/dev/null 2>&1 || true
+          git worktree remove --force "$merge_dir" >/dev/null 2>&1 || true
+
+          cat > "$body_file" <<'BODY'
+          Automatic synchronization requested by a push to `main`.
+
+          Merge this PR with a **merge commit** so `main` becomes an ancestor of
+          `windows`. Do not squash and do not synchronize with `cherry-pick`.
+
+          The workflow checked that this merge has no conflicts. The usual Linux
+          and Windows CI runs on the PR before merge.
+          BODY
+          echo "Source main commit: \`$MAIN_SHA\`." >> "$body_file"
+
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --base windows --head main --state open --json number --jq '.[0].number // empty')
+
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
+            echo "Updated existing sync PR #$existing."
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base windows --head main --title "Sync main into windows" --body-file "$body_file"
+          fi
