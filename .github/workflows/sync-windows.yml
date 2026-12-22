@@ -102,7 +102,7 @@ jobs:
           BODY
           echo "Source main commit: \`$MAIN_SHA\`." >> "$body_file"
 
-          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --base windows --head main --state open --json number --jq '.[0].number // empty')
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --base windows --state open --limit 100 --json number,headRefName,title --jq '.[] | select(.headRefName == "main" or (.title | startswith("Sync main into windows"))) | .number' | head -n 1)
 
           if [ -n "$existing" ]; then
             gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
