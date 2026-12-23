@@ -58,23 +58,9 @@ const SOURCE_VIEW_KEY: &str = "axys-source-view";
 /// must eventually authenticate or cancel it.
 pub type AuthenticateHandler = Rc<dyn Fn(&View, AuthPrompt)>;
 
-/// Which WebKit signal reported a popup request.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PopupSource {
-    /// The view's `create` signal (window.open()).
-    Create,
-    /// A `NewWindowAction` policy decision (target=_blank, window.open()).
-    Policy,
-}
-
-/// Recently seen popups: URL, reporting signal and when. A list (not a
-/// single slot) so interleaved `window.open()` calls that are reported as
-/// `create(A), create(B), policy(A), policy(B)` still pair up correctly.
-type PopupGuard = Rc<RefCell<Vec<(String, PopupSource, Instant)>>>;
-
-fn new_popup_guard() -> PopupGuard {
-    Rc::new(RefCell::new(Vec::new()))
-}
+/// Adopts a WebKit-created related view as a browser tab. Returns the view
+/// given back to WebKit, or `None` when the popup is blocked.
+pub type PopupOpener = Rc<dyn Fn(&View, Option<String>) -> Option<View>>;
 
 /// Links to these schemes open their application without asking: mail
 /// links and phone numbers are everywhere and low-risk. Every other
@@ -143,12 +129,17 @@ fn new_popup_burst() -> PopupBurst {
     Rc::new(RefCell::new(std::collections::VecDeque::new()))
 }
 
-/// Popups only ever open web pages, and only as the result of a user
-/// gesture: `window.open()` from page load or a timer is how popup spam
-/// starts. Pages that open `about:`, `blob:` or `javascript:` windows are
-/// not supported (the URL is opened as a regular tab, see `wire_popups`).
+/// Popups only ever open web pages or an explicit blank opener window, and
+/// only as the result of a user gesture: `window.open()` from page load or a
+/// timer is how popup spam starts. `about:blank` is allowed because
+/// `window.open()` with no URL and `window.open("about:blank")` both start
+/// there and initialize the document from script. Other `about:`, `blob:`
+/// and `javascript:` windows remain unsupported.
 fn popup_allowed(uri: &str, user_gesture: bool) -> bool {
-    user_gesture && (uri.starts_with("http://") || uri.starts_with("https://"))
+    user_gesture
+        && (uri.starts_with("http://")
+            || uri.starts_with("https://")
+            || uri.eq_ignore_ascii_case("about:blank"))
 }
 
 /// Records one event and says whether it fits in `limit` per `window`.
@@ -1165,46 +1156,56 @@ impl BrowserEngine {
     /// dropped, script dialogs hang, and a dead web process leaves a blank
     /// tab that looks like a full browser crash.
     ///
-    /// `open_in_new_tab` is called (via idle, to avoid re-entrancy) with the
-    /// URL of popups / new-window navigations. `show_notification` receives
-    /// (title, body) of web notifications to surface as desktop notifications.
-    /// `on_authenticate` gets HTTP/proxy authentication requests; it must
-    /// eventually call `authenticate()` or `cancel()` on the request.
+    /// `open_popup` is called synchronously from WebKit's `create` signal with
+    /// the originating view and target URI. It must build a related view, adopt
+    /// it as a tab and return it so WebKit can continue the original navigation
+    /// (including POST bodies) there. Returning `None` blocks the popup.
+    /// `show_notification` receives (title, body) of web notifications to
+    /// surface as desktop notifications. `on_authenticate` gets HTTP/proxy
+    /// authentication requests; it must eventually call `authenticate()` or
+    /// `cancel()` on the request.
     pub fn wire_view(
         view: &View,
-        open_in_new_tab: Rc<dyn Fn(String)>,
+        open_popup: PopupOpener,
+        close_page: Rc<dyn Fn()>,
         show_notification: Rc<dyn Fn(String, String)>,
         on_authenticate: AuthenticateHandler,
         permissions: PermissionManager,
         clipboard_reads: Rc<dyn Fn() -> bool>,
     ) {
-        // Shared popup guard: window.open() typically fires `create` AND a
-        // NewWindow policy decision for the same URL — one guard for both
-        // paths so the same URL can never open two tabs.
-        let popup_guard = new_popup_guard();
         let popup_burst = new_popup_burst();
         let log_budget = new_view_log_budget();
+        let app_closing = view.close_flag();
+        let origin = view.downgrade();
         let view = view.webkit();
 
-        Self::wire_policy(
-            view,
-            open_in_new_tab.clone(),
-            popup_guard.clone(),
-            popup_burst.clone(),
-            log_budget.clone(),
-        );
-        Self::wire_popups(
-            view,
-            open_in_new_tab,
-            popup_guard,
-            popup_burst,
-            log_budget.clone(),
-        );
+        Self::wire_policy(view, log_budget.clone());
+        Self::wire_popups(view, origin, open_popup, popup_burst, log_budget.clone());
+        Self::wire_popups_close(view, app_closing, close_page);
         Self::wire_permissions(view, permissions, clipboard_reads);
         Self::wire_dialogs(view, log_budget);
         Self::wire_crash_recovery(view);
         Self::wire_notifications(view, show_notification);
         Self::wire_authentication(view, on_authenticate);
+    }
+
+    /// Closes the tab when page script calls `window.close()`. Deferred to an
+    /// idle so the signal returns to WebKit before the view is torn down.
+    fn wire_popups_close(view: &WebView, app_closing: Rc<Cell<bool>>, close_page: Rc<dyn Fn()>) {
+        // `close()` calls `try_close()`, which emits this signal again; the
+        // page must request its tab close only once, and app-initiated
+        // teardown (suspension, tab close, shutdown) must not close a tab.
+        let fired = Rc::new(Cell::new(false));
+
+        view.connect_close(move |_| {
+            if app_closing.get() || fired.replace(true) {
+                return;
+            }
+
+            let close_page = close_page.clone();
+
+            glib::idle_add_local_once(move || close_page());
+        });
     }
 
     /// Schemes the engine never loads itself: handed to the desktop
@@ -1217,16 +1218,15 @@ impl BrowserEngine {
         super::shared::is_external_scheme(uri)
     }
 
-    /// The single decision for both popup signals. Order matters: the
-    /// freshness check comes before the burst limit so a `create`+`policy`
-    /// pair for one popup consumes one slot, not two.
+    /// The single popup admission decision: an allowed URI and a user gesture
+    /// first, then the burst limit. A rejected request never consumes a slot,
+    /// and the URL is not part of the key: two genuine openings of the same
+    /// URL are two separate requests and must both be allowed.
     fn popup_may_open(
-        guard: &PopupGuard,
         burst: &PopupBurst,
         log_budget: &ViewLogBudget,
         uri: &str,
         user_gesture: bool,
-        source: PopupSource,
     ) -> bool {
         if !popup_allowed(uri, user_gesture) {
             if uri.starts_with("http://") || uri.starts_with("https://") {
@@ -1238,10 +1238,6 @@ impl BrowserEngine {
                 });
             }
 
-            return false;
-        }
-
-        if !Self::popup_is_fresh(guard, uri, source) {
             return false;
         }
 
@@ -1259,47 +1255,7 @@ impl BrowserEngine {
         true
     }
 
-    /// First-seen check for a popup URL; records it when fresh.
-    ///
-    /// window.open() can report the same request through BOTH `create` and
-    /// a NewWindow policy decision, with no shared request identity. So a
-    /// request is a duplicate only when the same URL arrives through the
-    /// *other* signal within a short window; that match is consumed. The
-    /// same signal repeating a URL (a page deliberately opening it twice,
-    /// OAuth retries) is always a genuine new opening and goes through.
-    fn popup_is_fresh(guard: &PopupGuard, uri: &str, source: PopupSource) -> bool {
-        let mut entries = guard.borrow_mut();
-
-        let now = Instant::now();
-
-        entries.retain(|(_, _, seen)| now.duration_since(*seen) <= Duration::from_secs(1));
-
-        // A duplicate is the same URL arriving through the *other* signal;
-        // consume exactly one matching entry so paired `create`+`policy`
-        // emissions open a single tab even when several popups interleave.
-        if let Some(position) = entries
-            .iter()
-            .position(|(seen, seen_source, _)| seen == uri && *seen_source != source)
-        {
-            entries.remove(position);
-
-            false
-        } else {
-            entries.push((uri.to_string(), source, now));
-
-            true
-        }
-    }
-
-    fn wire_policy(
-        view: &WebView,
-        open_in_new_tab: Rc<dyn Fn(String)>,
-        popup_guard: PopupGuard,
-        popup_burst: PopupBurst,
-        log_budget: ViewLogBudget,
-    ) {
-        // Dedupe: window.open() typically fires `create` AND a NewWindow
-        // policy decision for the same URL. Opening both would duplicate tabs.
+    fn wire_policy(view: &WebView, log_budget: ViewLogBudget) {
         let external_dialog_open = Rc::new(Cell::new(false));
 
         view.connect_decide_policy(move |view, decision, decision_type| {
@@ -1350,27 +1306,11 @@ impl BrowserEngine {
                         return true;
                     }
 
-                    if decision_type == PolicyDecisionType::NewWindowAction {
-                        if let Some(uri) = uri
-                            && Self::popup_may_open(
-                                &popup_guard,
-                                &popup_burst,
-                                &log_budget,
-                                &uri,
-                                user_gesture,
-                                PopupSource::Policy,
-                            )
-                        {
-                            let opener = open_in_new_tab.clone();
-
-                            glib::idle_add_local_once(move || opener(uri));
-                        }
-
-                        decision.ignore();
-
-                        return true;
-                    }
-
+                    // New-window navigations (window.open / target=_blank)
+                    // must proceed so WebKit emits `create`; that is the one
+                    // canonical path that decides admission and returns the
+                    // related view WebKit continues the original navigation
+                    // in (including a POST body).
                     decision.use_();
                     true
                 }
@@ -1476,36 +1416,36 @@ impl BrowserEngine {
 
     fn wire_popups(
         view: &WebView,
-        open_in_new_tab: Rc<dyn Fn(String)>,
-        popup_guard: PopupGuard,
+        origin: WeakView,
+        open_popup: PopupOpener,
         popup_burst: PopupBurst,
         log_budget: ViewLogBudget,
     ) {
+        // This is the single canonical creation path for window.open(),
+        // target=_blank links and POST forms with target=_blank. Returning a
+        // related WebView here lets WebKit finish the original request in it;
+        // returning None cancels the new window without creating anything.
         view.connect_create(move |_, action| {
             let user_gesture = action.is_user_gesture();
-
-            if let Some(uri) = action
+            let uri = action
                 .request()
                 .and_then(|r| r.uri())
                 .map(|u| u.to_string())
-                && Self::popup_may_open(
-                    &popup_guard,
-                    &popup_burst,
-                    &log_budget,
-                    &uri,
-                    user_gesture,
-                    PopupSource::Create,
-                )
-            {
-                let opener = open_in_new_tab.clone();
+                .filter(|uri| !uri.is_empty())
+                .unwrap_or_else(|| "about:blank".to_string());
 
-                glib::idle_add_local_once(move || opener(uri));
+            if Self::is_external_scheme(&uri) {
+                return None;
             }
 
-            // Return None: the URL is opened as a regular tab (see above)
-            // instead of a half-wired related view, which is the stable
-            // option for OAuth / window.open flows.
-            None
+            if !Self::popup_may_open(&popup_burst, &log_budget, &uri, user_gesture) {
+                return None;
+            }
+
+            let origin = origin.upgrade()?;
+            let new_view = open_popup(&origin, Some(uri))?;
+
+            Some(new_view.widget().clone())
         });
     }
 
@@ -2278,186 +2218,27 @@ mod tests {
 
     use super::*;
 
-    const A: &str = "https://example.com/a";
-
     #[test]
-    fn popup_guard_dedupes_create_plus_policy_pair() {
-        let guard = new_popup_guard();
-
-        assert!(BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Create
-        ));
-        assert!(!BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Policy
-        ));
-    }
-
-    #[test]
-    fn popup_guard_dedupes_in_either_order() {
-        let guard = new_popup_guard();
-
-        assert!(BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Policy
-        ));
-        assert!(!BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Create
-        ));
-    }
-
-    #[test]
-    fn popup_guard_allows_same_url_twice_from_one_signal() {
-        // Two real window.open(A) calls must open two tabs.
-        let guard = new_popup_guard();
-
-        assert!(BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Create
-        ));
-        assert!(BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Create
-        ));
-    }
-
-    #[test]
-    fn popup_guard_allows_different_urls() {
-        let guard = new_popup_guard();
-
-        assert!(BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Create
-        ));
-        assert!(BrowserEngine::popup_is_fresh(
-            &guard,
-            "https://example.com/b",
-            PopupSource::Policy
-        ));
-    }
-
-    #[test]
-    fn popup_guard_match_is_consumed() {
-        let guard = new_popup_guard();
-
-        assert!(BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Create
-        ));
-        assert!(!BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Policy
-        ));
-        // A later genuine opening of the same URL still works.
-        assert!(BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Policy
-        ));
-    }
-
-    #[test]
-    fn popup_guard_expires() {
-        let guard = new_popup_guard();
-
-        assert!(BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Create
-        ));
-
-        let stale = Instant::now()
-            .checked_sub(Duration::from_secs(5))
-            .unwrap_or_else(Instant::now);
-
-        for entry in guard.borrow_mut().iter_mut() {
-            entry.2 = stale;
-        }
-
-        assert!(BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Policy
-        ));
-    }
-
-    #[test]
-    fn popup_guard_pairs_interleaved_popups() {
-        // Two window.open() calls reported as create(A), create(B),
-        // policy(A), policy(B) must yield exactly two openings, not four.
-        let guard = new_popup_guard();
-
-        const B: &str = "https://example.com/b";
-
-        assert!(BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Create
-        ));
-        assert!(BrowserEngine::popup_is_fresh(
-            &guard,
-            B,
-            PopupSource::Create
-        ));
-        assert!(!BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Policy
-        ));
-        assert!(!BrowserEngine::popup_is_fresh(
-            &guard,
-            B,
-            PopupSource::Policy
-        ));
-    }
-
-    #[test]
-    fn popup_guard_pairs_duplicate_ur_ls() {
-        // create(A), create(A), policy(A), policy(A) = two real openings.
-        let guard = new_popup_guard();
-
-        assert!(BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Create
-        ));
-        assert!(BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Create
-        ));
-        assert!(!BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Policy
-        ));
-        assert!(!BrowserEngine::popup_is_fresh(
-            &guard,
-            A,
-            PopupSource::Policy
-        ));
-    }
-
-    #[test]
-    fn popups_need_a_user_gesture_and_a_web_url() {
+    fn popups_need_a_user_gesture_and_an_allowed_url() {
         assert!(popup_allowed("https://example.com/x", true));
         assert!(popup_allowed("http://example.com/x", true));
+        assert!(popup_allowed("about:blank", true));
+        assert!(popup_allowed("ABOUT:BLANK", true));
         assert!(!popup_allowed("https://example.com/x", false));
+        assert!(!popup_allowed("about:blank", false));
         assert!(!popup_allowed("javascript:alert(1)", true));
-        assert!(!popup_allowed("about:blank", true));
         assert!(!popup_allowed("blob:https://example.com/id", true));
         assert!(!popup_allowed("file:///etc/passwd", true));
+    }
+
+    #[test]
+    fn two_legitimate_openings_of_the_same_url_use_two_burst_slots() {
+        let burst = new_popup_burst();
+        let now = Instant::now();
+
+        assert!(popup_burst_ok(&burst, now));
+        assert!(popup_burst_ok(&burst, now));
+        assert_eq!(burst.borrow().len(), 2);
     }
 
     #[test]
@@ -2485,61 +2266,44 @@ mod tests {
 
     #[test]
     fn popup_without_gesture_never_consumes_a_burst_slot() {
-        let guard = new_popup_guard();
         let burst = new_popup_burst();
 
         for i in 0..50 {
             let uri = format!("https://spam.example/{i}");
 
-            assert!(!may_open(&guard, &burst, &uri, false, PopupSource::Create));
+            assert!(!may_open(&burst, &uri, false));
         }
 
         assert!(burst.borrow().is_empty());
-        assert!(guard.borrow().is_empty(), "nothing even reaches the guard");
-        assert!(may_open(
-            &guard,
-            &burst,
-            "https://ok.example/",
-            true,
-            PopupSource::Create
-        ));
+        assert!(may_open(&burst, "https://ok.example/", true));
     }
 
     #[test]
-    fn a_popup_reported_by_both_signals_uses_one_burst_slot() {
-        let guard = new_popup_guard();
+    fn popup_admission_keeps_the_burst_limit_after_allowed_opens() {
         let burst = new_popup_burst();
 
         for i in 0..POPUP_BURST_LIMIT {
             let uri = format!("https://site.example/{i}");
 
-            assert!(may_open(&guard, &burst, &uri, true, PopupSource::Create));
-            assert!(
-                !may_open(&guard, &burst, &uri, true, PopupSource::Policy),
-                "the paired signal is a duplicate"
-            );
+            assert!(may_open(&burst, &uri, true));
         }
 
+        assert!(!may_open(&burst, "https://site.example/extra", true));
         assert_eq!(burst.borrow().len(), POPUP_BURST_LIMIT);
-        assert!(!may_open(
-            &guard,
-            &burst,
-            "https://site.example/extra",
-            true,
-            PopupSource::Create
-        ));
     }
 
-    fn may_open(
-        guard: &PopupGuard,
-        burst: &PopupBurst,
-        uri: &str,
-        gesture: bool,
-        source: PopupSource,
-    ) -> bool {
+    #[test]
+    fn the_same_url_twice_passes_admission_twice() {
+        let burst = new_popup_burst();
+
+        assert!(may_open(&burst, "https://same.example/", true));
+        assert!(may_open(&burst, "https://same.example/", true));
+    }
+
+    fn may_open(burst: &PopupBurst, uri: &str, gesture: bool) -> bool {
         let budget = new_view_log_budget();
 
-        BrowserEngine::popup_may_open(guard, burst, &budget, uri, gesture, source)
+        BrowserEngine::popup_may_open(burst, &budget, uri, gesture)
     }
 
     #[test]

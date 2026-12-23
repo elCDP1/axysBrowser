@@ -5,7 +5,7 @@
 //! subscriptions. The engine's own types never appear in these signatures, so
 //! `ui/` compiles against this surface on both platforms.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ops::Deref;
 use std::rc::Rc;
 
@@ -26,15 +26,39 @@ pub struct View {
     /// Handlers the page owns. They hold the page weakly and disconnect when
     /// the page goes away, so keeping them here always outlives the signal.
     signals: Rc<RefCell<Vec<Subscription>>>,
+    /// Number of live views that share this WebView's web process. A view
+    /// created with WebKit's `related-view` shares the opener's process, so
+    /// only the last view in the group may terminate it.
+    process_group: Rc<Cell<usize>>,
+    /// Makes `close()` idempotent across clones of the same view.
+    closed: Rc<Cell<bool>>,
 }
 
 impl View {
-    /// Wraps a view the engine just created.
+    /// Wraps a view the engine just created (its own web process).
     pub(crate) fn from_webkit(inner: WebView) -> Self {
         Self {
             inner,
             find: Rc::new(RefCell::new(FindState::default())),
             signals: Rc::new(RefCell::new(Vec::new())),
+            process_group: Rc::new(Cell::new(1)),
+            closed: Rc::new(Cell::new(false)),
+        }
+    }
+
+    /// Wraps a popup view that WebKit created related to `parent`; both
+    /// views share one web process until the last of them closes.
+    pub(crate) fn from_webkit_related(inner: WebView, parent: &View) -> Self {
+        let process_group = parent.process_group.clone();
+
+        process_group.set(process_group.get() + 1);
+
+        Self {
+            inner,
+            find: Rc::new(RefCell::new(FindState::default())),
+            signals: Rc::new(RefCell::new(Vec::new())),
+            process_group,
+            closed: Rc::new(Cell::new(false)),
         }
     }
 
@@ -51,7 +75,13 @@ impl View {
 
     /// A handle that does not keep the page alive.
     pub fn downgrade(&self) -> WeakView {
-        WeakView::of(&self.inner)
+        WeakView::of(self)
+    }
+
+    /// Shared flag set when the application tears this view down; suppresses
+    /// the page-close signal handler during suspension, tab close or shutdown.
+    pub(crate) fn close_flag(&self) -> Rc<Cell<bool>> {
+        self.closed.clone()
     }
 
     // Navigation -----------------------------------------------------------
@@ -89,11 +119,23 @@ impl View {
         self.inner.stop_loading();
     }
 
-    /// Leaves the page: stops loading, closes the view and ends the process.
+    /// Leaves the page: stops loading, closes the view and ends the shared
+    /// web process only when the last view using it closes.
     pub fn close(&self) {
+        if self.closed.replace(true) {
+            return;
+        }
+
         self.inner.stop_loading();
         self.inner.try_close();
-        self.inner.terminate_web_process();
+
+        let remaining = self.process_group.get().saturating_sub(1);
+
+        self.process_group.set(remaining);
+
+        if remaining == 0 {
+            self.inner.terminate_web_process();
+        }
     }
 
     pub fn uri(&self) -> Option<String> {
@@ -497,19 +539,35 @@ struct FindState {
 #[derive(Clone)]
 pub struct WeakView {
     inner: glib::WeakRef<WebView>,
+    process_group: std::rc::Weak<Cell<usize>>,
+    closed: std::rc::Weak<Cell<bool>>,
 }
 
 impl WeakView {
-    /// Wraps an engine view's weak reference, for the places that receive the
-    /// engine's own pointer (signal handlers, mostly).
-    pub(crate) fn of(view: &WebView) -> Self {
+    /// Wraps an engine view's weak reference, preserving its process group and
+    /// close flag without keeping the view or its signal handlers alive.
+    pub(crate) fn of(view: &View) -> Self {
         Self {
-            inner: view.downgrade(),
+            inner: view.inner.downgrade(),
+            process_group: Rc::downgrade(&view.process_group),
+            closed: Rc::downgrade(&view.closed),
         }
     }
 
     /// The page, if it is still alive.
     pub fn upgrade(&self) -> Option<View> {
-        self.inner.upgrade().map(View::from_webkit)
+        Some(View {
+            inner: self.inner.upgrade()?,
+            find: Rc::new(RefCell::new(FindState::default())),
+            signals: Rc::new(RefCell::new(Vec::new())),
+            process_group: self
+                .process_group
+                .upgrade()
+                .unwrap_or_else(|| Rc::new(Cell::new(1))),
+            closed: self
+                .closed
+                .upgrade()
+                .unwrap_or_else(|| Rc::new(Cell::new(false))),
+        })
     }
 }
