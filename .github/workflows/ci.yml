@@ -262,7 +262,8 @@ jobs:
     # tracks; this job is what keeps the compile side from regressing.
     if: >-
       (github.event_name == 'push' && github.ref == 'refs/heads/windows') ||
-      (github.event_name == 'pull_request' && github.base_ref == 'windows')
+      (github.event_name == 'pull_request' && github.base_ref == 'windows') ||
+      (github.event_name == 'workflow_dispatch' && (github.ref == 'refs/heads/windows' || github.ref == 'refs/heads/sync/main-to-windows'))
     runs-on: windows-2022
     # Servo compiles SpiderMonkey, ANGLE and several hundred crates on a cold
     # cache (~15 min on this image); GTK4 for MSVC is another download.
