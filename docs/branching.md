@@ -61,14 +61,32 @@ do not force-push either base branch. The PR from your working branch targets
 `windows`; `windows` never receives direct pushes.
 
 `.github/workflows/sync-windows.yml` runs on every push to `main`. It checks
-whether `main` is already an ancestor of `windows`; otherwise it checks a
-local merge of `main` into `windows`:
+whether `main` is already an ancestor of `windows`; otherwise it runs
+`.github/sync-windows.sh` to create the branch `sync/main-to-windows` from
+`windows` with `main` merged in, restores every protected path from
+`windows`, and pushes that already-merged branch:
 
-- with no conflicts, it opens a PR from `main` to `windows` (or updates the
-  existing open PR's body with the new push);
+- with no conflicts, it opens a PR from `sync/main-to-windows` to `windows` (or
+  updates the existing open PR and its branch);
 - with conflicts, it opens one issue titled `Sync conflict: main into windows`
   listing the conflicted files (or updates that open issue instead of creating a
   duplicate), so no conflicting PR is left behind.
+
+GitHub does not run custom merge drivers when it merges a PR. The workflow
+therefore builds a real merge commit on `sync/main-to-windows` first, and the
+PR can only be merged as a merge commit. Because a PR created with
+`GITHUB_TOKEN` does not trigger `pull_request` workflows, the workflow also
+dispatches `ci.yml` on `sync/main-to-windows` with `workflow_dispatch` (it needs
+`contents: write`, `pull-requests: write`, `issues: write` and `actions: write`,
+and the repository must allow GitHub Actions to create pull requests).
+
+The merge script also restores the protected paths explicitly after
+`git merge --no-commit`, including paths added by `main` that `windows` does
+not have and paths deleted by `windows`. This matters because Git's `ours`
+merge rule only keeps the current branch's version when both branches changed
+the file since the merge base; if only `main` changed a protected file, a plain
+`merge=ours` merge would take `main`'s version. The script is covered by
+`.github/test-sync-windows.sh`, which the CI lint job runs.
 
 Once the sync PR is merged, the next push to `main` repeats the cycle.
 
