@@ -19,6 +19,11 @@
 //! ephemeral session, and history/downloads/bookmarks writes are gated on
 //! `!private_mode` (see [`ui::window`]).
 
+#[cfg(not(target_os = "linux"))]
+compile_error!(
+    "the `main` branch builds the WebKitGTK backend on Linux only; the Windows + Servo port lives on the `windows` branch"
+);
+
 rust_i18n::i18n!("locales", fallback = "en");
 
 mod app;
@@ -27,6 +32,7 @@ mod browser;
 mod i18n;
 mod internal;
 mod paths;
+mod platform;
 mod theme;
 mod ui;
 

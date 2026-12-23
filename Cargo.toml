@@ -14,12 +14,16 @@ categories = ["gui"]
 
 [dependencies]
 gtk = { package = "gtk4", version = "0.11", features = ["v4_10"] }
-webkit6 = { version = "0.6.1", features = ["v2_52"] }
-webkit6-sys = "0.6.0"
 serde = { version = "1", features = ["derive"] }
 toml = "1.1"
 url = "2"
 rust-i18n = "4.2"
+
+# The engine is per platform: WebKitGTK on Linux. `windows` adds Servo in its
+# own target table. GTK4 stays common: it is the interface on both.
+[target.'cfg(target_os = "linux")'.dependencies]
+webkit6 = { version = "0.6.1", features = ["v2_52"] }
+webkit6-sys = "0.6.0"
 
 [profile.release]
 strip = true

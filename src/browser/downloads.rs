@@ -2,17 +2,24 @@ use std::cell::RefCell;
 use std::path::{Path, PathBuf};
 use std::rc::{Rc, Weak};
 
+use crate::browser::engine::{Download, Session};
 use gtk::Application;
+// The save dialog is the only gio user, and it answers a real transfer.
+#[cfg(target_os = "linux")]
 use gtk::gio;
+// Only the interception touches widgets; without it the file is plain data.
+#[cfg(target_os = "linux")]
 use gtk::prelude::*;
-use webkit6::Download;
-use webkit6::NetworkSession;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum DownloadStatus {
     InProgress,
+    /// Reached only by a transfer that gets to finish, which needs a backend
+    /// that can start one.
+    #[cfg(target_os = "linux")]
     Completed,
     Cancelled,
+    #[cfg(target_os = "linux")]
     Failed(String),
 }
 
@@ -27,6 +34,8 @@ impl DownloadStatus {
 pub struct DownloadEntry {
     pub id: u64,
     pub filename: String,
+    /// Where the save dialog put it. Only a transfer that was saved has one.
+    #[cfg(target_os = "linux")]
     pub path: PathBuf,
     pub progress: f64,
     pub status: DownloadStatus,
@@ -44,13 +53,13 @@ impl DownloadEntry {
             return 0.0;
         }
 
-        let elapsed = self.download.elapsed_time();
+        let elapsed = self.download.elapsed_seconds();
 
         if elapsed <= 0.0 {
             return 0.0;
         }
 
-        self.download.received_data_length() as f64 / elapsed
+        self.download.received_bytes() as f64 / elapsed
     }
 }
 
@@ -118,7 +127,12 @@ fn notify_listeners(listeners: &DownloadListeners) {
 pub struct DownloadManager {
     entries: Rc<RefCell<Vec<DownloadEntry>>>,
     listeners: DownloadListeners,
+    /// Ids are handed out where a transfer arrives, so only a backend that can
+    /// produce one needs a counter.
+    #[cfg(target_os = "linux")]
     next_id: Rc<RefCell<u64>>,
+    /// Only a finished transfer is announced.
+    #[cfg(target_os = "linux")]
     application: Application,
     /// Whether finished downloads pop a desktop notification (off in
     /// private windows: the filename would linger in the shell).
@@ -129,10 +143,15 @@ pub struct DownloadManager {
 
 impl DownloadManager {
     pub fn new(application: Application) -> Self {
+        #[cfg(not(target_os = "linux"))]
+        let _ = application;
+
         Self {
             entries: Rc::new(RefCell::new(Vec::new())),
             listeners: Rc::new(RefCell::new(Vec::new())),
+            #[cfg(target_os = "linux")]
             next_id: Rc::new(RefCell::new(1)),
+            #[cfg(target_os = "linux")]
             application,
             announce: Rc::new(std::cell::Cell::new(true)),
             private: Rc::new(std::cell::Cell::new(false)),
@@ -184,6 +203,9 @@ impl DownloadManager {
     }
 
     /// Opens the system file manager with the given file selected/highlighted.
+    /// Only a finished transfer has a folder to show: this is called from the
+    /// downloads page's "completed" row, which exists where transfers do.
+    #[cfg(target_os = "linux")]
     pub fn open_containing_folder(path: &Path) {
         let launcher = gtk::FileLauncher::new(Some(&gio::File::for_path(path)));
 
@@ -194,13 +216,20 @@ impl DownloadManager {
         });
     }
 
-    /// Wires up a `NetworkSession` so downloads started in it (triggered by
-    /// web content, e.g. clicking a download link or "Save Image As") are
-    /// tracked here and prompt the user for a destination.
-    pub fn watch(&self, session: &NetworkSession) {
+    /// Nothing to watch: the Servo backend cannot produce a [`Download`] at
+    /// all, so the seam's session hook never fires and a handler registered
+    /// here would be code that can never run.
+    #[cfg(not(target_os = "linux"))]
+    pub fn watch(&self, _session: &Session) {}
+
+    /// Wires up a session so downloads started in it (triggered by web
+    /// content, e.g. clicking a download link or "Save Image As") are tracked
+    /// here and prompt the user for a destination.
+    #[cfg(target_os = "linux")]
+    pub fn watch(&self, session: &Session) {
         let manager = self.clone();
 
-        session.connect_download_started(move |_session, download| {
+        session.on_download_started(move |download| {
             let id = {
                 let mut next = manager.next_id.borrow_mut();
                 let id = *next;
@@ -223,14 +252,14 @@ impl DownloadManager {
                 let entries = Rc::downgrade(&manager.entries);
                 let listeners = Rc::downgrade(&manager.listeners);
 
-                download.connect_decide_destination(move |download, suggested_filename| {
+                download.on_decide_destination(move |download, suggested_filename| {
                     let (Some(entries), Some(listeners)) = (entries.upgrade(), listeners.upgrade())
                     else {
                         // The window/session that owned this download is gone;
-                        // don't leave WebKit waiting for a destination.
+                        // don't leave the engine waiting for a destination.
                         download.cancel();
 
-                        return true;
+                        return;
                     };
 
                     let sanitized = sanitize_download_name(suggested_filename);
@@ -254,10 +283,7 @@ impl DownloadManager {
                     // Resolve the parent from the WebView that initiated the
                     // download. The active window may have changed while
                     // WebKit was deciding the destination.
-                    let parent = download
-                        .web_view()
-                        .and_then(|view| view.root())
-                        .and_then(|root| root.downcast::<gtk::Window>().ok());
+                    let parent = download.parent_window();
 
                     dialog.save(
                         parent.as_ref(),
@@ -300,8 +326,6 @@ impl DownloadManager {
                             }
                         },
                     );
-
-                    true
                 });
             }
 
@@ -309,13 +333,13 @@ impl DownloadManager {
                 let entries = Rc::downgrade(&manager.entries);
                 let listeners = Rc::downgrade(&manager.listeners);
 
-                download.connect_estimated_progress_notify(move |download| {
+                download.on_progress(move |download| {
                     let (Some(entries), Some(listeners)) = (entries.upgrade(), listeners.upgrade())
                     else {
                         return;
                     };
 
-                    let progress = download.estimated_progress();
+                    let progress = download.progress();
 
                     // Progress fires very frequently; rebuilding the toolbar
                     // popover and downloads page on every tick wastes main
@@ -345,7 +369,7 @@ impl DownloadManager {
                 let announce = Rc::downgrade(&manager.announce);
                 let application = manager.application.clone();
 
-                download.connect_finished(move |_download| {
+                download.on_finished(move || {
                     let (Some(entries), Some(listeners), Some(announce)) =
                         (entries.upgrade(), listeners.upgrade(), announce.upgrade())
                     else {
@@ -405,7 +429,7 @@ impl DownloadManager {
                 let entries = Rc::downgrade(&manager.entries);
                 let listeners = Rc::downgrade(&manager.listeners);
 
-                download.connect_failed(move |_download, error| {
+                download.on_failed(move |error, cancelled| {
                     let (Some(entries), Some(listeners)) = (entries.upgrade(), listeners.upgrade())
                     else {
                         return;
@@ -414,7 +438,7 @@ impl DownloadManager {
                     if let Some(entry) = entries.borrow_mut().iter_mut().find(|e| e.id == id)
                         && entry.status != DownloadStatus::Cancelled
                     {
-                        entry.status = if error.matches(webkit6::DownloadError::CancelledByUser) {
+                        entry.status = if cancelled {
                             DownloadStatus::Cancelled
                         } else {
                             DownloadStatus::Failed(error.to_string())
@@ -473,6 +497,9 @@ impl DownloadManager {
 
 /// Returns the local path for the UI and the URI WebKit needs as the
 /// destination. `file.uri()` percent-encodes spaces and non-ASCII names.
+///
+/// Only the save dialog that answers a real transfer asks for one.
+#[cfg(target_os = "linux")]
 fn download_target(file: &gio::File) -> Option<(PathBuf, String)> {
     Some((file.path()?, file.uri().as_str().to_owned()))
 }
@@ -559,6 +586,7 @@ mod tests {
         assert_eq!(format_speed(1536.0), "1.5 KB/s");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn download_target_uses_an_encoded_uri() {
         let path = std::env::temp_dir().join("axys download ñ.txt");
@@ -655,8 +683,10 @@ mod tests {
     #[test]
     fn only_an_in_progress_download_is_cancellable() {
         assert!(DownloadStatus::InProgress.is_cancellable());
+        #[cfg(target_os = "linux")]
         assert!(!DownloadStatus::Completed.is_cancellable());
         assert!(!DownloadStatus::Cancelled.is_cancellable());
+        #[cfg(target_os = "linux")]
         assert!(!DownloadStatus::Failed("network".to_string()).is_cancellable());
     }
 }

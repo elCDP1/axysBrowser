@@ -19,9 +19,8 @@ use std::time::{Duration, Instant};
 use gtk::glib;
 use gtk::prelude::*;
 
+use crate::browser::engine::View;
 use crate::browser::tabs::{NewTabCallback, Tab};
-use webkit6::WebView;
-use webkit6::prelude::WebViewExt;
 
 const A_TITLE: &str = "axys-suspend-a";
 const B_TITLE: &str = "axys-suspend-b";
@@ -71,19 +70,19 @@ fn page_url(base: &str, file: &str) -> String {
     format!("{base}{file}")
 }
 
-fn view_of(tabs: &Rc<RefCell<Vec<Tab>>>, id: usize) -> Option<WebView> {
+fn view_of(tabs: &Rc<RefCell<Vec<Tab>>>, id: usize) -> Option<View> {
     tabs.borrow()
         .iter()
         .find(|tab| tab.id == id)
         .and_then(|tab| tab.web_view.clone())
 }
 
-fn scroll_position_of(view: &WebView, done: impl FnOnce(f64, f64) + 'static) {
-    crate::browser::engine::scroll_position(view, done);
+fn scroll_position_of(view: &View, done: impl FnOnce(f64, f64) + 'static) {
+    view.scroll_position(done);
 }
 
-fn scroll_view_to(view: &WebView, x: f64, y: f64) {
-    crate::browser::engine::scroll_to(view, x, y);
+fn scroll_view_to(view: &View, x: f64, y: f64) {
+    view.scroll_to(x, y);
 }
 
 async fn read_scroll(tabs: &Rc<RefCell<Vec<Tab>>>, id: usize) -> Option<f64> {
@@ -184,12 +183,8 @@ fn report_navigation(
         };
 
         let view = tab.web_view.as_ref();
-        let view_url = view
-            .and_then(|view| view.uri().map(|uri| uri.to_string()))
-            .unwrap_or_default();
-        let title = view
-            .and_then(|view| view.title().map(|title| title.to_string()))
-            .unwrap_or_default();
+        let view_url = view.and_then(|view| view.uri()).unwrap_or_default();
+        let title = view.and_then(|view| view.title()).unwrap_or_default();
 
         (
             tab.uri.clone(),
@@ -414,10 +409,8 @@ async fn run(ctx: SmokeContext, base: String) {
             tab.is_suspended,
             tab.web_view.is_some(),
             tab.uri.clone(),
-            view.and_then(|view| view.uri().map(|uri| uri.to_string()))
-                .unwrap_or_default(),
-            view.and_then(|view| view.title().map(|title| title.to_string()))
-                .unwrap_or_default(),
+            view.and_then(|view| view.uri()).unwrap_or_default(),
+            view.and_then(|view| view.title()).unwrap_or_default(),
             tab.history.len(),
             tab.history_index,
             tab.can_go_back(),
@@ -560,8 +553,8 @@ async fn run(ctx: SmokeContext, base: String) {
                 usize::from(tab.is_suspended),
                 tab.uri,
                 tab.title,
-                view.and_then(|v| v.uri().map(|u| u.to_string())),
-                view.and_then(|v| v.title().map(|t| t.to_string())),
+                view.and_then(|v| v.uri()),
+                view.and_then(|v| v.title()),
                 view.map(|v| v.is_loading()),
                 tab.restore_scroll,
             );
@@ -588,10 +581,8 @@ async fn run(ctx: SmokeContext, base: String) {
             tab.is_suspended,
             tab.web_view.is_some(),
             tab.uri.clone(),
-            view.and_then(|view| view.uri().map(|uri| uri.to_string()))
-                .unwrap_or_default(),
-            view.and_then(|view| view.title().map(|title| title.to_string()))
-                .unwrap_or_default(),
+            view.and_then(|view| view.uri()).unwrap_or_default(),
+            view.and_then(|view| view.title()).unwrap_or_default(),
             tab.history.len(),
             tab.history_index,
             view.map(|view| view.zoom_level()).unwrap_or(0.0),

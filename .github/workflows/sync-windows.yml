@@ -1,0 +1,136 @@
+name: Sync main into windows
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: sync-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  sync:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+      issues: write
+      actions: write
+
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          ref: main
+          fetch-depth: 0
+
+      - name: Create the merged sync branch and open or update the sync PR
+        env:
+          GH_TOKEN: ${{ github.token }}
+          MAIN_SHA: ${{ github.sha }}
+          SYNC_BRANCH: sync/main-to-windows
+        run: |
+          set -euo pipefail
+
+          git fetch --no-tags origin \
+            +refs/heads/main:refs/remotes/origin/main \
+            +refs/heads/windows:refs/remotes/origin/windows
+
+          if git merge-base --is-ancestor origin/main origin/windows; then
+            echo "main is already contained in windows; no sync PR is needed."
+            exit 0
+          fi
+
+          merge_dir="$RUNNER_TEMP/sync-merge"
+          merge_log="$RUNNER_TEMP/merge.log"
+          conflict_file="$RUNNER_TEMP/conflicts.txt"
+          body_file="$RUNNER_TEMP/sync-pr-body.md"
+          rm -rf "$merge_dir" "$merge_log" "$conflict_file"
+          git worktree add --detach "$merge_dir" origin/windows
+
+          git -C "$merge_dir" config user.name "github-actions[bot]"
+          git -C "$merge_dir" config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+          set +e
+          (
+            cd "$merge_dir"
+            MERGE_LOG="$merge_log" CONFLICT_FILE="$conflict_file" \
+              bash "$GITHUB_WORKSPACE/.github/sync-windows.sh" \
+              origin/main origin/windows "$SYNC_BRANCH"
+          )
+          sync_status=$?
+          set -e
+
+          if [ "$sync_status" -eq 2 ]; then
+            conflicted=$(cat "$conflict_file" 2>/dev/null || true)
+            if [ -z "$conflicted" ]; then
+              conflicted=$(cat "$merge_log" 2>/dev/null || true)
+            fi
+            git worktree remove --force "$merge_dir" >/dev/null 2>&1 || true
+
+            conflict_title="Sync conflict: main into windows"
+            {
+              echo "The automatic sync of \`main\` into \`windows\` stopped on merge conflicts after push \`$MAIN_SHA\`."
+              echo
+              echo "Conflicted files:"
+              echo
+              echo '```'
+              echo "$conflicted"
+              echo '```'
+              echo
+              echo "Resolve locally with a normal merge (\`git merge main\` on a branch based on \`windows\`), never with \`cherry-pick\`, and open a PR targeting \`windows\`."
+            } > "$body_file"
+
+            existing=$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --limit 100 --json number,title --jq ".[] | select(.title == \"$conflict_title\") | .number" | head -n 1)
+
+            if [ -n "$existing" ]; then
+              gh issue edit "$existing" --repo "$GITHUB_REPOSITORY" --body-file "$body_file"
+              echo "Updated existing conflict issue #$existing."
+            else
+              gh issue create --repo "$GITHUB_REPOSITORY" --title "$conflict_title" --body-file "$body_file"
+            fi
+
+            exit 0
+          fi
+
+          if [ "$sync_status" -ne 0 ]; then
+            cat "$merge_log" >&2 || true
+            git worktree remove --force "$merge_dir" >/dev/null 2>&1 || true
+            exit "$sync_status"
+          fi
+
+          remote_sha=$(git ls-remote origin "refs/heads/$SYNC_BRANCH" | awk '{print $1}')
+          if [ -n "$remote_sha" ]; then
+            git -C "$merge_dir" push origin "HEAD:refs/heads/$SYNC_BRANCH" \
+              --force-with-lease="refs/heads/$SYNC_BRANCH:$remote_sha"
+          else
+            git -C "$merge_dir" push origin "HEAD:refs/heads/$SYNC_BRANCH"
+          fi
+          git worktree remove --force "$merge_dir" >/dev/null 2>&1 || true
+
+          cat > "$body_file" <<'BODY'
+          Automatic synchronization requested by a push to `main`.
+
+          Merge this PR with a **merge commit** so `main` becomes an ancestor of
+          `windows`. Do not squash and do not synchronize with `cherry-pick`.
+
+          The workflow created the branch `sync/main-to-windows` by merging
+          `main` into `windows` and restored the protected Windows files from
+          `windows`. The CI workflow is dispatched on this branch because a PR
+          created with `GITHUB_TOKEN` does not trigger `pull_request` workflows.
+          BODY
+          echo "Source main commit: \`$MAIN_SHA\`." >> "$body_file"
+
+          existing=$(gh pr list --repo "$GITHUB_REPOSITORY" --base windows --state open --limit 100 --json number,headRefName --jq ".[] | select(.headRefName == \"$SYNC_BRANCH\") | .number" | head -n 1)
+
+          if [ -n "$existing" ]; then
+            gh pr edit "$existing" --repo "$GITHUB_REPOSITORY" --title "Sync main into windows" --body-file "$body_file"
+            echo "Updated existing sync PR #$existing."
+          else
+            gh pr create --repo "$GITHUB_REPOSITORY" --base windows --head "$SYNC_BRANCH" --title "Sync main into windows" --body-file "$body_file"
+          fi
+
+          gh workflow run ci.yml --repo "$GITHUB_REPOSITORY" --ref "$SYNC_BRANCH"

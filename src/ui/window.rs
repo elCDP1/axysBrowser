@@ -7,11 +7,12 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use webkit6::{ContextMenuItem, LoadEvent, NetworkSession, WebView, prelude::WebViewExt};
 
 use crate::app_state::AppState;
 use crate::browser::address::SearchConfig;
-use crate::browser::engine::BrowserEngine;
+use crate::browser::engine::{
+    BrowserEngine, LoadState, MenuItem, Session, View, ViewConfig, WeakView,
+};
 use crate::browser::tabs::{NewTabCallback, Tab};
 use crate::internal::pages::resources::TabRow;
 use crate::internal::pages::tools::ToolAction;
@@ -26,11 +27,85 @@ use super::navigation::{address_text_for, begin_web_load, is_tab_target, resolve
 use super::tabs::TabBar;
 use super::toolbar::{Toolbar, ToolbarOptions};
 
+fn maximize_window(window: &ApplicationWindow) {
+    window.maximize();
+}
+
 type TabIdSlot = Rc<RefCell<Option<Rc<dyn Fn(usize)>>>>;
 type FreeMemorySlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
-fn maximize_window(window: &ApplicationWindow) {
-    window.maximize();
+#[cfg(target_os = "windows")]
+type PageHit = (View, f64, f64);
+#[cfg(target_os = "windows")]
+type PressInterceptor = Rc<dyn Fn(f64, f64) -> bool>;
+#[cfg(target_os = "windows")]
+type RightClickHandler = Rc<dyn Fn(f64, f64)>;
+
+/// Finds the popup an engine uses for its context menu. WebKitGTK attaches a
+/// `GtkPopoverMenu` to the view; Servo attaches a `GtkPopover` to its picture.
+fn find_context_popover(widget: &gtk::Widget) -> Option<gtk::Popover> {
+    let mut child = widget.first_child();
+
+    while let Some(current) = child {
+        if let Some(popover) = current.downcast_ref::<gtk::Popover>() {
+            return Some(popover.clone());
+        }
+
+        if let Some(found) = find_context_popover(&current) {
+            return Some(found);
+        }
+
+        child = current.next_sibling();
+    }
+
+    None
+}
+
+/// Attaches the window's gesture tracker to the context-menu popup. The menu
+/// is created just after the engine asks for its entries, so a few short
+/// retries cover that delay. Motion that passes the drag threshold closes the
+/// popup and lets the normal gesture run.
+fn attach_popover_gesture(
+    view: WeakView,
+    handle_slot: Rc<RefCell<Option<super::gestures::GestureHandle>>>,
+    attached: Rc<RefCell<Option<gtk::glib::WeakRef<gtk::Popover>>>>,
+    attempts: u8,
+) {
+    let delay_ms = if attempts == 5 { 0 } else { 10 };
+
+    gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), move || {
+        let Some(view) = view.upgrade() else {
+            return;
+        };
+        let Some(popover) = find_context_popover(view.widget()) else {
+            if attempts > 0 {
+                attach_popover_gesture(view.downgrade(), handle_slot, attached, attempts - 1);
+            }
+
+            return;
+        };
+
+        let already_attached = {
+            attached
+                .borrow()
+                .as_ref()
+                .and_then(|weak| weak.upgrade())
+                .is_some_and(|old| old == popover)
+        };
+
+        if already_attached {
+            return;
+        }
+
+        let Some(handle) = handle_slot.borrow().clone() else {
+            return;
+        };
+
+        let popover_for_close = popover.clone();
+
+        handle.attach_closing_on_drag(&popover, Rc::new(move || popover_for_close.popdown()));
+        *attached.borrow_mut() = Some(popover.downgrade());
+    });
 }
 
 /// Process-wide counter for web-notification ids. Per-window counters reused
@@ -96,73 +171,6 @@ fn combined_navigation_state(
         tab_can_go_back || engine_back,
         tab_can_go_forward || engine_forward,
     )
-}
-
-/// Finds the popup WebKit uses for its native context menu. The popup lives as
-/// a `GtkPopoverMenu` child of the view while the menu is open.
-fn find_context_popover(widget: &gtk::Widget) -> Option<gtk::PopoverMenu> {
-    let mut child = widget.first_child();
-
-    while let Some(current) = child {
-        if let Some(popover) = current.downcast_ref::<gtk::PopoverMenu>() {
-            return Some(popover.clone());
-        }
-
-        if let Some(found) = find_context_popover(&current) {
-            return Some(found);
-        }
-
-        child = current.next_sibling();
-    }
-
-    None
-}
-
-/// Attaches the window's gesture tracker to WebKit's native context-menu
-/// popup. WebKit creates the popup just after the `context-menu` signal, so a
-/// few short retries cover that delay. Once attached, motion that passes the
-/// drag threshold closes the popup and lets the normal gesture run.
-fn attach_popover_gesture(
-    web_view: gtk::glib::WeakRef<WebView>,
-    handle_slot: Rc<RefCell<Option<super::gestures::GestureHandle>>>,
-    attached: Rc<RefCell<Option<gtk::glib::WeakRef<gtk::PopoverMenu>>>>,
-    attempts: u8,
-) {
-    let delay_ms = if attempts == 5 { 0 } else { 10 };
-
-    gtk::glib::timeout_add_local_once(std::time::Duration::from_millis(delay_ms), move || {
-        let Some(view) = web_view.upgrade() else {
-            return;
-        };
-        let Some(popover) = find_context_popover(view.upcast_ref()) else {
-            if attempts > 0 {
-                attach_popover_gesture(web_view, handle_slot, attached, attempts - 1);
-            }
-
-            return;
-        };
-
-        let already_attached = {
-            attached
-                .borrow()
-                .as_ref()
-                .and_then(|weak| weak.upgrade())
-                .is_some_and(|old| old == popover)
-        };
-
-        if already_attached {
-            return;
-        }
-
-        let Some(handle) = handle_slot.borrow().clone() else {
-            return;
-        };
-
-        let popover_for_close = popover.clone();
-
-        handle.attach_closing_on_drag(&popover, Rc::new(move || popover_for_close.popdown()));
-        *attached.borrow_mut() = Some(popover.downgrade());
-    });
 }
 
 /// Whether an asynchronous "Save page as…" may still export.
@@ -291,7 +299,7 @@ pub fn build_window(app: &Application, state: Rc<AppState>) {
 /// Used for URLs handed by the system (default-browser launches,
 /// `xdg-open`), which plain activation would otherwise drop.
 pub fn build_window_with_url(app: &Application, state: Rc<AppState>, url: Option<String>) {
-    let session = state.network_session.clone();
+    let session = state.session.clone();
     let search = state.search.clone();
 
     build_browser_window(
@@ -306,7 +314,7 @@ pub fn build_window_with_url(app: &Application, state: Rc<AppState>, url: Option
 }
 
 pub fn build_private_window(app: &Application, state: Rc<AppState>) {
-    let session = BrowserEngine::create_ephemeral_session();
+    let session = Session::ephemeral(state.settings.borrow().tracking_prevention);
 
     // Private downloads get their own manager: they never appear in normal
     // windows and die with this window. Desktop toasts are muted so
@@ -326,7 +334,7 @@ pub fn build_private_window(app: &Application, state: Rc<AppState>) {
 fn build_browser_window(
     app: &Application,
     state: Rc<AppState>,
-    session: NetworkSession,
+    session: Session,
     search: Rc<RefCell<SearchConfig>>,
     private_mode: bool,
     downloads: crate::browser::downloads::DownloadManager,
@@ -408,6 +416,8 @@ fn build_browser_window(
     let active_id = Rc::new(Cell::new(usize::MAX));
     let next_id = Rc::new(Cell::new(0usize));
 
+    // Late-bound suspension callbacks: navigation and internal pages reach
+    // them before the view factory and closures below are built.
     let suspend_slot: TabIdSlot = Rc::new(RefCell::new(None));
     let reactivate_slot: TabIdSlot = Rc::new(RefCell::new(None));
     let free_memory_slot: FreeMemorySlot = Rc::new(RefCell::new(None));
@@ -431,11 +441,18 @@ fn build_browser_window(
     // windows used to hardcode "no third-party" and silently ignored a profile
     // set to "block all cookies": a privacy setting must not stop applying
     // just because the window is private.
-    crate::browser::engine::apply_cookie_policy(&session, &state.settings.borrow().cookie_policy);
+    session.apply_cookie_policy(&state.settings.borrow().cookie_policy);
+
+    // One seam session per window: it is what creates pages, so "which engine
+    // and which cookie jar" is decided once, not per tab. Cloning it shares
+    // the same engine session, so every tab of a window sees one cookie jar.
+    let engine_session = session.clone();
 
     // One permission manager per window: private windows share a single
     // ephemeral one across all their tabs (never persisted), normal
-    // windows share the profile-wide persisted one.
+    // windows share the profile-wide persisted one. Absent on the backend
+    // that cannot ask a page for a decision at all.
+    #[cfg(target_os = "linux")]
     let window_permissions = if private_mode {
         crate::browser::permissions::PermissionManager::ephemeral()
     } else {
@@ -481,13 +498,18 @@ fn build_browser_window(
     top_stack.set_valign(gtk::Align::Fill);
     top_stack.set_transition_type(StackTransitionType::None);
 
-    let current_web_view = Rc::new(RefCell::new(None::<WebView>));
+    let current_web_view = Rc::new(RefCell::new(None::<View>));
 
     // Last web (non-internal) view that committed a load anywhere in this
     // window, held weakly so a closed tab's WebView can still be freed.
     // The page-scoped tools fall back to it when the active tab is showing
     // an internal page (e.g. the Tools page itself).
-    let last_web_view: Rc<RefCell<Option<gtk::glib::WeakRef<WebView>>>> =
+    let last_web_view: Rc<RefCell<Option<WeakView>>> = Rc::new(RefCell::new(None));
+
+    // Filled once the window root has its gesture tracker. The context-menu
+    // popup needs the same tracker to notice a right-drag while it has the
+    // pointer.
+    let gesture_handle_slot: Rc<RefCell<Option<super::gestures::GestureHandle>>> =
         Rc::new(RefCell::new(None));
 
     let tabbar_slot: Rc<RefCell<Option<TabBar>>> = Rc::new(RefCell::new(None));
@@ -571,8 +593,10 @@ fn build_browser_window(
             // An internal page is a native GTK child; the tab's WebView may
             // still hold a previous page (and keep loading it). Only expose it
             // as current when it is actually the visible child, or reload,
-            // zoom and the bookmark star would act on a hidden page.
-            let showing_web = content.visible_child_name().as_deref() == Some("web");
+            // zoom and the bookmark star would act on a hidden page. A
+            // suspended tab has no view at all until it is reactivated.
+            let showing_web =
+                content.visible_child_name().as_deref() == Some("web") && web_view.is_some();
 
             // Clear the previous tab's find highlights before switching.
             if let Some(findbar) = findbar_slot.borrow().as_ref()
@@ -599,25 +623,25 @@ fn build_browser_window(
                     findbar.hide();
                 }
             } else if let Some(findbar) = findbar_slot.borrow().as_ref()
-                && let Some(web_view) = web_view.as_ref()
+                && let Some(view) = web_view.as_ref()
             {
                 // Keep an open findbar searching in the newly shown tab.
-                findbar.research_in(web_view);
+                findbar.research_in(view);
             }
 
             if let Some(toolbar) = toolbar_slot.borrow().as_ref() {
+                let shown_view = if showing_web { web_view.as_ref() } else { None };
+
                 toolbar.address.set_text(address_text_for(&uri));
 
-                toolbar.set_loading(
-                    showing_web && web_view.as_ref().is_some_and(|view| view.is_loading()),
-                );
+                toolbar.set_loading(shown_view.is_some_and(|view| view.is_loading()));
 
                 let (back, forward) = combined_navigation_state(
                     can_go_back,
                     can_go_forward,
                     restored_history,
-                    showing_web && web_view.as_ref().is_some_and(|view| view.can_go_back()),
-                    showing_web && web_view.as_ref().is_some_and(|view| view.can_go_forward()),
+                    shown_view.is_some_and(|view| view.can_go_back()),
+                    shown_view.is_some_and(|view| view.can_go_forward()),
                 );
 
                 toolbar.set_navigation_state(back, forward);
@@ -704,19 +728,22 @@ fn build_browser_window(
 
             top_stack.remove(&removed.content);
 
-            if let Some(web_view) = &removed.web_view {
-                web_view.stop_loading();
-
-                // Each tab owns its web process (views are never "related"), so
-                // end it explicitly: otherwise WebKit may keep the closed page's
-                // process, and the page's memory with it, alive in its process
-                // cache. TerminatedByApi is ignored by the crash handler.
-                web_view.terminate_web_process();
+            // Each tab owns its web process (views are never "related"), so
+            // ending the page also ends it: otherwise WebKit may keep the
+            // closed page's process, and the page's memory with it, alive in
+            // its process cache. TerminatedByApi is ignored by the crash
+            // handler.
+            // A suspended tab has no view to close; a live one owns its web
+            // process (views are never "related"), so ending the page also
+            // ends it: otherwise WebKit may keep the closed page's process,
+            // and the page's memory with it, alive in its process cache.
+            if let Some(view) = &removed.web_view {
+                view.close();
 
                 // Drop find hooks so the closed tab's controller (and view)
                 // can be freed; they re-hook lazily on the next search.
                 if let Some(findbar) = findbar_slot.borrow().as_ref() {
-                    findbar.forget_hook(web_view);
+                    findbar.forget_hook(view);
                 }
             }
 
@@ -752,7 +779,7 @@ fn build_browser_window(
     // Page-scoped tools (view source, zoom) work on the active tab when it
     // holds a real page, and otherwise on the last web page that loaded in
     // this window. The inspector is WebKit's own right-click entry.
-    let target_view: Rc<dyn Fn() -> Option<WebView>> = {
+    let target_view: Rc<dyn Fn() -> Option<View>> = {
         let current_web_view = current_web_view.clone();
         let last_web_view = last_web_view.clone();
 
@@ -773,7 +800,7 @@ fn build_browser_window(
     // Strictly the visible tab. Print and Save must never fall back to
     // `last_web_view`: on an internal page that would print or save a hidden
     // page from another tab.
-    let current_page_view: Rc<dyn Fn() -> Option<WebView>> = {
+    let current_page_view: Rc<dyn Fn() -> Option<View>> = {
         let current_web_view = current_web_view.clone();
 
         Rc::new(move || {
@@ -962,8 +989,8 @@ fn build_browser_window(
                     *current_web_view.borrow_mut() = None;
                 }
 
-                if let Some(web_view) = &web_view {
-                    web_view.stop_loading();
+                if let Some(view) = &web_view {
+                    view.stop_loading();
                 }
 
                 // Switching to an internal page maps it synchronously, and a
@@ -1104,7 +1131,6 @@ fn build_browser_window(
         Rc::new(move || {
             let id = active_id.get();
 
-            // A suspended tab has no view yet: recreate one before navigating.
             let reactivate = {
                 let suspended = tabs
                     .borrow()
@@ -1205,14 +1231,16 @@ fn build_browser_window(
                 return;
             };
 
+            let Some(web_view) = web_view else {
+                return;
+            };
+
             if let Some(page) = router::page_name(&target) {
                 content.set_visible_child_name(page);
 
                 *current_web_view.borrow_mut() = None;
 
-                if let Some(web_view) = &web_view {
-                    web_view.stop_loading();
-                }
+                web_view.stop_loading();
 
                 if let Some(toolbar) = toolbar_slot.borrow().as_ref() {
                     toolbar.address.set_text(address_text_for(&target));
@@ -1232,10 +1260,6 @@ fn build_browser_window(
 
                 top_stack.set_visible_child(&content);
             } else {
-                let Some(web_view) = web_view else {
-                    return;
-                };
-
                 content.set_visible_child_name("web");
 
                 *current_web_view.borrow_mut() = Some(web_view.clone());
@@ -1260,7 +1284,6 @@ fn build_browser_window(
         Rc::new(move || {
             let id = active_id.get();
 
-            // A suspended tab has no view yet: recreate one before navigating.
             let reactivate = {
                 let suspended = tabs
                     .borrow()
@@ -1343,14 +1366,16 @@ fn build_browser_window(
                 return;
             };
 
+            let Some(web_view) = web_view else {
+                return;
+            };
+
             if let Some(page) = router::page_name(&target) {
                 content.set_visible_child_name(page);
 
                 *current_web_view.borrow_mut() = None;
 
-                if let Some(web_view) = &web_view {
-                    web_view.stop_loading();
-                }
+                web_view.stop_loading();
 
                 if let Some(toolbar) = toolbar_slot.borrow().as_ref() {
                     toolbar.address.set_text(address_text_for(&target));
@@ -1370,10 +1395,6 @@ fn build_browser_window(
 
                 top_stack.set_visible_child(&content);
             } else {
-                let Some(web_view) = web_view else {
-                    return;
-                };
-
                 content.set_visible_child_name("web");
 
                 *current_web_view.borrow_mut() = Some(web_view.clone());
@@ -1432,22 +1453,17 @@ fn build_browser_window(
     // the only strong handle into that closure.
     let window_weak = window.downgrade();
 
-    // Filled once the window root has its gesture tracker. The native context
-    // menu popup needs the same tracker to notice a right-drag while it has the
-    // pointer.
-    let gesture_handle_slot: Rc<RefCell<Option<super::gestures::GestureHandle>>> =
-        Rc::new(RefCell::new(None));
-
-    // Creates and wires one tab's WebView. Shared by `new_tab` and by
-    // reactivating a suspended tab: both need the same configuration,
+    // Creates and wires one tab's engine view. Shared by `new_tab` and by
+    // reactivating a suspended tab: both need the same page configuration,
     // input hooks and signal handlers bound to that tab's id.
-    let make_view: Rc<dyn Fn(usize) -> WebView> = {
+    let make_view: Rc<dyn Fn(usize) -> View> = {
         let state = state.clone();
         let gesture_handle_slot = gesture_handle_slot.clone();
-        let session = session.clone();
+        let engine_session = engine_session.clone();
         let open_in_new_tab = open_in_new_tab.clone();
         let show_notification = show_notification.clone();
         let clipboard_reads = clipboard_reads.clone();
+        #[cfg(target_os = "linux")]
         let window_permissions = window_permissions.clone();
         let window_weak = window_weak.clone();
         let tabs = tabs.clone();
@@ -1458,19 +1474,28 @@ fn build_browser_window(
         let tabbar_slot = Rc::downgrade(&tabbar_slot);
         let window_history = window_history.clone();
 
-        Rc::new(move |id: usize| -> WebView {
-            let web_view = WebView::builder().network_session(&session).build();
+        Rc::new(move |id: usize| -> View {
+            let (developer_tools, hardware_acceleration) = {
+                let settings = state.settings.borrow();
+
+                (
+                    settings.developer_tools && !private_mode,
+                    settings.hardware_acceleration,
+                )
+            };
+
+            // The page is built by the session, not by the window: this is the
+            // seam's creation point, and the only place the interface used to
+            // assemble an engine view itself.
+            let web_view = engine_session.view(&ViewConfig {
+                developer_tools,
+                hardware_acceleration,
+            });
 
             web_view.set_hexpand(true);
             web_view.set_vexpand(true);
             web_view.set_halign(gtk::Align::Fill);
             web_view.set_valign(gtk::Align::Fill);
-
-            BrowserEngine::configure(
-                &web_view,
-                state.settings.borrow().developer_tools && !private_mode,
-                state.settings.borrow().hardware_acceleration,
-            );
 
             // Ctrl+wheel is the zoom gesture users expect from Chromium.
             // Capture it before WebKit scrolls the page, but leave an
@@ -1525,11 +1550,13 @@ fn build_browser_window(
                 web_view.add_controller(zoom_wheel);
             }
 
+            #[cfg(target_os = "linux")]
             let permissions = window_permissions.clone();
 
             let on_authenticate: crate::browser::engine::AuthenticateHandler =
                 Rc::new(crate::ui::auth::prompt);
 
+            #[cfg(target_os = "linux")]
             BrowserEngine::wire_view(
                 &web_view,
                 open_in_new_tab.clone(),
@@ -1539,41 +1566,29 @@ fn build_browser_window(
                 clipboard_reads.clone(),
             );
 
+            // Servo has no permission store to hand over: it denies every
+            // request itself, so the seam takes one argument less there.
+            #[cfg(not(target_os = "linux"))]
+            BrowserEngine::wire_view(
+                &web_view,
+                open_in_new_tab.clone(),
+                show_notification.clone(),
+                on_authenticate,
+                clipboard_reads.clone(),
+            );
+
             // WebKit's default menu already contains the usual navigation,
             // link/image and "Inspect Element" entries (the latter when
             // developer extras are enabled). Append the Chromium-style
             // "View page source" entry instead of replacing that menu.
             {
-                let web_view_weak = web_view.downgrade();
                 let state_for_menu = state.clone();
+                let web_view_weak = web_view.downgrade();
                 let gesture_handle_slot = gesture_handle_slot.clone();
                 let attached_popover =
-                    Rc::new(RefCell::new(None::<gtk::glib::WeakRef<gtk::PopoverMenu>>));
+                    Rc::new(RefCell::new(None::<gtk::glib::WeakRef<gtk::Popover>>));
 
-                web_view.connect_context_menu(move |_, menu, _hit_test| {
-                    let Some(web_view) = web_view_weak.upgrade() else {
-                        return false;
-                    };
-
-                    let action = gio::SimpleAction::new("view-source", None);
-
-                    {
-                        let web_view = web_view.downgrade();
-
-                        action.connect_activate(move |_, _| {
-                            if let Some(web_view) = web_view.upgrade() {
-                                let _ = web_view.activate_action("win.view-source", None);
-                            }
-                        });
-                    }
-
-                    menu.append(&ContextMenuItem::new_separator());
-                    menu.append(&ContextMenuItem::from_gaction(
-                        &action,
-                        &rust_i18n::t!("tools.view_source"),
-                        None,
-                    ));
-
+                web_view.on_context_menu(move || {
                     if state_for_menu.settings.borrow().enable_mouse_gestures {
                         attach_popover_gesture(
                             web_view_weak.clone(),
@@ -1583,15 +1598,18 @@ fn build_browser_window(
                         );
                     }
 
-                    // false: let WebKit show its default menu with our item.
-                    false
+                    vec![
+                        MenuItem::Separator,
+                        MenuItem::Action {
+                            label: rust_i18n::t!("tools.view_source").to_string(),
+                            action: "win.view-source".to_string(),
+                        },
+                    ]
                 });
             }
 
-            if private_mode
-                && let Some(settings) = webkit6::prelude::WebViewExt::settings(&web_view)
-            {
-                settings.set_enable_developer_extras(false);
+            if private_mode {
+                web_view.set_developer_extras(false);
             }
 
             {
@@ -1599,8 +1617,8 @@ fn build_browser_window(
                 let active_id = active_id.clone();
                 let toolbar_slot = toolbar_slot.clone();
 
-                web_view.connect_uri_notify(move |view| {
-                    let Some(uri) = view.uri().map(|uri| uri.to_string()) else {
+                web_view.on_uri_changed(move |uri| {
+                    let Some(uri) = uri.map(str::to_string) else {
                         return;
                     };
 
@@ -1634,7 +1652,7 @@ fn build_browser_window(
                     }
 
                     // Neither the tab bar (titles only) nor the bookmark bar
-                    // (bookmark list) depend on the URI — just update the
+                    // (bookmark list) depend on the URI â€” just update the
                     // address and the bookmark star.
                     if active_id.get() == id
                         && let Some(slot) = toolbar_slot.upgrade()
@@ -1652,18 +1670,21 @@ fn build_browser_window(
                 let active_id = active_id.clone();
                 let tabbar_slot = tabbar_slot.clone();
 
-                web_view.connect_title_notify(move |view| {
+                let self_view = web_view.downgrade();
+
+                web_view.on_title_changed(move |page_title| {
                     // Collapse whitespace: page titles can contain newlines
                     // or control runs that would blow up the tab button.
-                    let title = view
-                        .title()
+                    let title = page_title
                         .map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
                         .filter(|title| !title.trim().is_empty())
                         .unwrap_or_else(|| {
                             if private_mode {
                                 rust_i18n::t!("privacy.title").to_string()
                             } else {
-                                view.uri()
+                                self_view
+                                    .upgrade()
+                                    .and_then(|view| view.uri())
                                     .and_then(|uri| crate::browser::address::title_from_uri(&uri))
                                     .unwrap_or_else(|| rust_i18n::t!("app.new_tab").to_string())
                             }
@@ -1696,12 +1717,14 @@ fn build_browser_window(
                 let toolbar_slot = toolbar_slot.clone();
                 let current_web_view = current_web_view.clone();
 
-                web_view.connect_is_loading_notify(move |view| {
+                let self_view = web_view.downgrade();
+
+                web_view.on_loading_changed(move |loading| {
                     if active_id.get() != id
                         || current_web_view
                             .borrow()
                             .as_ref()
-                            .is_none_or(|current| current != view)
+                            .is_some_and(|current| Some(current) != self_view.upgrade().as_ref())
                     {
                         return;
                     }
@@ -1709,7 +1732,7 @@ fn build_browser_window(
                     if let Some(slot) = toolbar_slot.upgrade()
                         && let Some(toolbar) = slot.borrow().as_ref()
                     {
-                        toolbar.set_loading(view.is_loading());
+                        toolbar.set_loading(loading);
                     }
                 });
             }
@@ -1718,8 +1741,14 @@ fn build_browser_window(
                 let tabs = tabs.clone();
                 let last_web_view = last_web_view.clone();
 
-                web_view.connect_load_changed(move |view, event| {
-                    if event == LoadEvent::Started
+                let self_view = web_view.downgrade();
+
+                web_view.on_load(move |state| {
+                    let Some(view) = self_view.upgrade() else {
+                        return;
+                    };
+
+                    if state == LoadState::Started
                         && let Ok(mut tabs) = tabs.try_borrow_mut()
                         && let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id)
                         && tab.return_to_internal
@@ -1730,15 +1759,15 @@ fn build_browser_window(
                         tab.return_to_internal = false;
                     }
 
-                    if event == LoadEvent::Committed {
+                    if state == LoadState::Committed {
                         if let Ok(mut tabs) = tabs.try_borrow_mut()
                             && let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id)
                         {
                             tab.committed = true;
                         }
 
-                        if view.uri().map(|uri| is_web_uri(&uri)).unwrap_or(false) {
-                            *last_web_view.borrow_mut() = Some(view.downgrade());
+                        if view.uri().is_some_and(|uri| is_web_uri(&uri)) {
+                            *last_web_view.borrow_mut() = Some(self_view.clone());
                         }
                     }
                 });
@@ -1750,17 +1779,23 @@ fn build_browser_window(
                 // real title in as soon as it arrives.
                 let window_history = window_history.clone();
 
-                web_view.connect_title_notify(move |view| {
-                    let Some(uri) = view.uri().map(|uri| uri.to_string()) else {
+                let self_view = web_view.downgrade();
+
+                web_view.on_title_changed(move |title| {
+                    let Some(view) = self_view.upgrade() else {
                         return;
                     };
 
-                    let Some(title) = view.title().map(|title| title.to_string()) else {
+                    let Some(uri) = view.uri() else {
+                        return;
+                    };
+
+                    let Some(title) = title else {
                         return;
                     };
 
                     if uri.starts_with("http://") || uri.starts_with("https://") {
-                        window_history.retitle(&uri, &title);
+                        window_history.retitle(&uri, title);
                     }
                 });
             }
@@ -1773,32 +1808,35 @@ fn build_browser_window(
                 let tabs = tabs.clone();
                 let tabbar_slot = tabbar_slot.clone();
 
-                web_view.connect_load_changed(move |view, event| {
+                let self_view = web_view.downgrade();
+
+                web_view.on_load(move |state| {
+                    let Some(view) = self_view.upgrade() else {
+                        return;
+                    };
+
                     // Reactivation: the recreated view starts at the top, so
                     // re-apply the scroll offset captured at suspension once
                     // the restored page has finished loading.
-                    if event == LoadEvent::Finished {
+                    if state == LoadState::Finished {
                         // Only consume the saved offset on the restored page's
                         // own load: a fresh view can report its blank document
                         // finishing first, and that must not eat the offset.
                         let restore = tabs
                             .borrow_mut()
                             .iter_mut()
-                            .find(|tab| {
-                                tab.id == id
-                                    && view.uri().is_some_and(|uri| uri.as_str() == tab.uri)
-                            })
+                            .find(|tab| tab.id == id && view.uri().as_ref() == Some(&tab.uri))
                             .and_then(|tab| tab.restore_scroll.take());
 
                         if let Some((x, y)) = restore {
-                            crate::browser::engine::scroll_to(view, x, y);
+                            view.scroll_to(x, y);
                         }
                     }
 
                     // A page without a `<title>` never fires a title change,
                     // so the tab kept its "New tab" placeholder: name it
                     // after the address once the load is over.
-                    if event == LoadEvent::Finished
+                    if state == LoadState::Finished
                         && !private_mode
                         && view.title().is_none_or(|title| title.trim().is_empty())
                         && let Some(title) = view
@@ -1826,11 +1864,11 @@ fn build_browser_window(
                     // finishing in the background must still be recorded.
                     // Private windows use an ephemeral manager, so this
                     // stays in memory only.
-                    if event == LoadEvent::Finished
-                        && let Some(uri) = view.uri().map(|uri| uri.to_string())
+                    if state == LoadState::Finished
+                        && let Some(uri) = view.uri()
                         && (uri.starts_with("http://") || uri.starts_with("https://"))
-                        && !BrowserEngine::take_error_page(view, &uri)
-                        && !BrowserEngine::take_source_view(view)
+                        && !BrowserEngine::take_error_page(&view, &uri)
+                        && !BrowserEngine::take_source_view(&view)
                     {
                         let title = view
                             .title()
@@ -1845,7 +1883,7 @@ fn build_browser_window(
                         || current_web_view
                             .borrow()
                             .as_ref()
-                            .is_none_or(|current| current != view)
+                            .is_some_and(|current| Some(current) != self_view.upgrade().as_ref())
                     {
                         return;
                     }
@@ -1875,18 +1913,24 @@ fn build_browser_window(
                             view.can_go_forward(),
                         );
 
-                        match event {
-                            LoadEvent::Started | LoadEvent::Committed | LoadEvent::Redirected => {
+                        match state {
+                            #[cfg(target_os = "linux")]
+                            LoadState::Started | LoadState::Committed | LoadState::Redirected => {
                                 toolbar.set_navigation_state(back, forward);
                             }
 
-                            LoadEvent::Finished => {
+                            // The backend that reports no redirect stage names
+                            // the two it does report.
+                            #[cfg(not(target_os = "linux"))]
+                            LoadState::Started | LoadState::Committed => {
+                                toolbar.set_navigation_state(back, forward);
+                            }
+
+                            LoadState::Finished => {
                                 toolbar.set_navigation_state(back, forward);
 
                                 toolbar.refresh_bookmark();
                             }
-
-                            _ => {}
                         }
                     }
                 });
@@ -1896,7 +1940,8 @@ fn build_browser_window(
         })
     };
 
-    // Recreates a suspended tab's view and puts it back in the tab's stack.
+    // Recreates a suspended tab's engine view and puts it back in the tab's
+    // stack (the same wiring as a new tab, bound to the same tab id).
     let reactivate_tab: Rc<dyn Fn(usize)> = {
         let tabs = tabs.clone();
         let top_stack = top_stack.clone();
@@ -1938,7 +1983,7 @@ fn build_browser_window(
 
             view.set_zoom_level(zoom);
 
-            content.add_named(&view, Some("web"));
+            content.add_named(view.widget(), Some("web"));
 
             if let Some(tab) = tabs.borrow_mut().iter_mut().find(|tab| tab.id == id) {
                 tab.mark_reactivated(view.clone());
@@ -2030,7 +2075,7 @@ fn build_browser_window(
                     tab.zoom_level = view.zoom_level();
 
                     if router::page_name(&tab.uri).is_none()
-                        && let Some(uri) = view.uri().map(|uri| uri.to_string())
+                        && let Some(uri) = view.uri()
                         && is_web_uri(&uri)
                     {
                         tab.uri = uri.clone();
@@ -2066,8 +2111,10 @@ fn build_browser_window(
                         tab.scroll_y = y;
                     }
 
-                    // Tear down on the next main-loop turn so the teardown is
-                    // never re-entered from inside an engine callback.
+                    // Tear down on the next main-loop turn: Servo holds its
+                    // JavaScript-evaluator borrow while it invokes this
+                    // callback, so calling back into the engine here would
+                    // re-enter it.
                     let view_for_finish = view_for_finish.clone();
                     let findbar_slot = findbar_slot.clone();
                     let tabs_weak = tabs_weak.clone();
@@ -2076,7 +2123,7 @@ fn build_browser_window(
                         std::time::Duration::from_millis(0),
                         move || {
                             view_for_finish.stop_loading();
-                            view_for_finish.terminate_web_process();
+                            view_for_finish.close();
 
                             // Drop find hooks so the suspended view can be freed.
                             if let Some(findbar) = findbar_slot.borrow().as_ref() {
@@ -2095,7 +2142,7 @@ fn build_browser_window(
 
                 let on_scroll = finish.clone();
 
-                crate::browser::engine::scroll_position(&view, move |x, y| on_scroll(x, y));
+                view.scroll_position(move |x, y| on_scroll(x, y));
 
                 let fallback = finish.clone();
 
@@ -2179,6 +2226,7 @@ fn build_browser_window(
         let zoom_level = zoom_level.clone();
         let show_picker = show_picker.clone();
         let page_builders = page_builders.clone();
+        #[cfg(target_os = "linux")]
         let window_permissions = window_permissions.clone();
         let on_private = open_private_toggle.clone();
         let suspend_tab = Rc::downgrade(&suspend_tab);
@@ -2199,7 +2247,7 @@ fn build_browser_window(
 
             let web_view = make_view(id);
 
-            content.add_named(&web_view, Some("web"));
+            content.add_named(web_view.widget(), Some("web"));
 
             // Wrapped once: pages store these, so they must not hold
             // `navigate_tab` (-> `top_stack`) or `close_tab` strongly.
@@ -2269,6 +2317,7 @@ fn build_browser_window(
                 let on_tool = on_tool.clone();
                 let zoom_level = zoom_level.clone();
                 let show_picker = show_picker.clone();
+                #[cfg(target_os = "linux")]
                 let window_permissions = window_permissions.clone();
                 let state = state.clone();
                 let downloads = downloads.clone();
@@ -2306,6 +2355,7 @@ fn build_browser_window(
                             on_history: local_history.clone(),
                             on_clear_browsing_data: local_clear_browsing_data.clone(),
                             history: window_history.clone(),
+                            #[cfg(target_os = "linux")]
                             permissions: window_permissions.clone(),
                             tab_rows: tab_rows.clone(),
                             on_close_tab: local_close_tab.clone(),
@@ -2477,39 +2527,10 @@ fn build_browser_window(
                 }
             });
 
-            let from_dom: Rc<dyn Fn()> = {
-                let view = view.clone();
+            {
                 let show = show.clone();
 
-                Rc::new(move || {
-                    let show = show.clone();
-
-                    view.evaluate_javascript(
-                        "document.documentElement ? document.documentElement.outerHTML : ''",
-                        None,
-                        None,
-                        gio::Cancellable::NONE,
-                        move |result| match result {
-                            Ok(value) => show(value.to_str().to_string()),
-                            Err(error) => eprintln!("Failed to read page source: {error}"),
-                        },
-                    );
-                })
-            };
-
-            match view.main_resource() {
-                Some(resource) => {
-                    let show = show.clone();
-                    let from_dom = from_dom.clone();
-
-                    resource.data(gio::Cancellable::NONE, move |result| match result {
-                        Ok(bytes) if !bytes.is_empty() => {
-                            show(String::from_utf8_lossy(&bytes).into_owned());
-                        }
-                        _ => from_dom(),
-                    });
-                }
-                None => from_dom(),
+                view.source(move |text| show(text));
             }
         })
     };
@@ -2640,7 +2661,7 @@ fn build_browser_window(
                         if let Some(tab) = tabs.borrow().iter().find(|tab| tab.id == id)
                             && let Some(view) = tab.web_view.as_ref()
                         {
-                            view.set_is_muted(!view.is_muted());
+                            view.set_muted(!view.is_muted());
                         }
                     }
                     TabAction::Close => close_tab(id),
@@ -2970,8 +2991,55 @@ fn build_browser_window(
             }
         });
 
+        // WebKitGTK opens its native context menu on press; leaving the press
+        // unclaimed keeps that menu intact and the tracker attached to its
+        // popover closes it when the drag passes the threshold.
+        #[cfg(target_os = "linux")]
         let intercept_press: Rc<dyn Fn(f64, f64) -> bool> = Rc::new(|_, _| false);
+
+        #[cfg(target_os = "linux")]
         let on_right_click: Rc<dyn Fn(f64, f64)> = Rc::new(|_, _| {});
+
+        // Servo opens its context menu on the secondary-button press too, so
+        // the press over the page is withheld until release: a drag runs the
+        // gesture, and a short click opens the engine's menu with a synthetic
+        // secondary click at the same point.
+        #[cfg(target_os = "windows")]
+        let (intercept_press, on_right_click): (PressInterceptor, RightClickHandler) = {
+            let hit_page: Rc<dyn Fn(f64, f64) -> Option<PageHit>> = {
+                let root = root.clone();
+                let current_web_view = current_web_view.clone();
+
+                Rc::new(move |x, y| {
+                    let view = current_web_view.borrow().clone()?;
+                    let widget = view.widget();
+                    let (px, py) = root.translate_coordinates(widget, x, y)?;
+                    let width = widget.width() as f64;
+                    let height = widget.height() as f64;
+
+                    if px < 0.0 || py < 0.0 || px >= width || py >= height {
+                        return None;
+                    }
+
+                    Some((view, px, py))
+                })
+            };
+
+            let intercept_press: PressInterceptor = {
+                let hit_page = hit_page.clone();
+
+                Rc::new(move |x, y| hit_page(x, y).is_some())
+            };
+
+            let on_right_click: RightClickHandler = Rc::new(move |x, y| {
+                if let Some((view, px, py)) = hit_page(x, y) {
+                    view.context_click(px, py);
+                }
+            });
+
+            (intercept_press, on_right_click)
+        };
+
         let handle =
             super::gestures::install(&root, enabled, intercept_press, on_right_click, on_action);
 
@@ -3061,6 +3129,7 @@ fn build_browser_window(
         let on_tool = on_tool.clone();
         let zoom_level = zoom_level.clone();
         let show_picker = show_picker.clone();
+        #[cfg(target_os = "linux")]
         let window_permissions = window_permissions.clone();
         let on_private = open_private_toggle.clone();
         let suspend_tab = Rc::downgrade(&suspend_slot);
@@ -3196,6 +3265,7 @@ fn build_browser_window(
                             on_history: local_history.clone(),
                             on_clear_browsing_data: local_clear_browsing_data.clone(),
                             history: window_history.clone(),
+                            #[cfg(target_os = "linux")]
                             permissions: window_permissions.clone(),
                             tab_rows: tab_rows.clone(),
                             on_close_tab: local_close_tab.clone(),
@@ -3285,21 +3355,16 @@ fn build_browser_window(
             // Cookie policy changes must reach this window's session too: a
             // private window owns an ephemeral one that `set_cookie_policy`
             // (which only knows the profile session) cannot reach.
-            crate::browser::engine::apply_cookie_policy(
-                &session,
-                &state.settings.borrow().cookie_policy,
-            );
+            session.apply_cookie_policy(&state.settings.borrow().cookie_policy);
 
             // A private window's ephemeral session is not the profile session
             // updated by `set_tracking_prevention`, so re-apply ITP here too.
-            session.set_itp_enabled(state.settings.borrow().tracking_prevention);
+            session.set_itp(state.settings.borrow().tracking_prevention);
 
             for tab in tabs.borrow().iter() {
-                if let Some(view) = &tab.web_view
-                    && let Some(settings) = webkit6::prelude::WebViewExt::settings(view)
-                {
-                    settings.set_enable_developer_extras(developer_tools);
-                    BrowserEngine::apply_hardware_acceleration(&settings, hardware_acceleration);
+                if let Some(view) = &tab.web_view {
+                    view.set_developer_extras(developer_tools);
+                    view.set_hardware_acceleration(hardware_acceleration);
                 }
             }
         })
@@ -3366,8 +3431,7 @@ fn build_browser_window(
 
                 if let Some(view) = &tab.web_view {
                     view.stop_loading();
-                    view.try_close();
-                    view.terminate_web_process();
+                    view.close();
                 }
             }
 
@@ -3404,9 +3468,7 @@ fn build_browser_window(
 
         Rc::new(move || {
             if let Some(view) = current_page_view() {
-                let operation = webkit6::PrintOperation::new(&view);
-
-                let _ = operation.run_dialog(window_weak.upgrade().as_ref());
+                let _ = view.print(window_weak.upgrade().as_ref());
             }
         })
     };
@@ -3476,16 +3538,11 @@ fn build_browser_window(
                     return;
                 }
 
-                view.save_to_file(
-                    &file,
-                    webkit6::SaveMode::Mhtml,
-                    gio::Cancellable::NONE,
-                    |result| {
-                        if let Err(error) = result {
-                            eprintln!("Could not save the page: {error}");
-                        }
-                    },
-                );
+                let _ = view.save_mhtml(&file, |result| {
+                    if let Err(error) = result {
+                        eprintln!("Could not save the page: {error}");
+                    }
+                });
             });
         })
     };
