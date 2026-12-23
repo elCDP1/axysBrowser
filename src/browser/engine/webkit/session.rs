@@ -74,6 +74,21 @@ impl Session {
         View::from_webkit(web_view)
     }
 
+    /// Creates a page related to `parent` for a popup/new-window request.
+    ///
+    /// The `related-view` construct property shares the parent's web process
+    /// and `NetworkSession` (including a private window's ephemeral one) with
+    /// the new view. WebKit then continues the original navigation — method,
+    /// POST body, headers and cookies included — in this view. Do not also set
+    /// `network-session`: WebKit rejects that combination with a critical.
+    pub fn related_view(&self, parent: &View, config: &ViewConfig) -> View {
+        let web_view = WebView::builder().related_view(parent.webkit()).build();
+
+        BrowserEngine::configure(&web_view, config);
+
+        View::from_webkit_related(web_view, parent)
+    }
+
     /// Deletes every cookie this session holds. Reports whether all of them
     /// were removed: a missing cookie manager counts as a failure, because
     /// then nothing was really wiped.

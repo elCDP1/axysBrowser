@@ -194,6 +194,12 @@ jobs:
       - name: GUI smoke under Xvfb (sandbox enabled)
         run: xvfb-run -a bash .github/gui-smoke.sh strict
 
+      - name: window.open / opener / POST target=_blank under Xvfb
+        run: xvfb-run -a bash .github/window-open-smoke.sh
+
+      - name: window.open / opener / POST target=_blank under Xvfb (sandbox enabled)
+        run: xvfb-run -a bash .github/window-open-smoke.sh strict
+
       - name: Rest memory under Xvfb
         run: xvfb-run -a bash .github/rest-smoke.sh
 
