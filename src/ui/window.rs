@@ -34,6 +34,14 @@ fn maximize_window(window: &ApplicationWindow) {
 type TabIdSlot = Rc<RefCell<Option<Rc<dyn Fn(usize)>>>>;
 type FreeMemorySlot = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
 
+#[cfg(target_os = "linux")]
+type RelatedTabCallback = Rc<dyn Fn(&View, Option<String>) -> Option<View>>;
+
+#[cfg(target_os = "linux")]
+type OpenPopup = Rc<dyn Fn(&View, Option<String>) -> Option<View>>;
+
+type OpenTab = Rc<dyn Fn(Option<&str>, Option<View>, bool) -> (usize, View)>;
+
 #[cfg(target_os = "windows")]
 type PageHit = (View, f64, f64);
 #[cfg(target_os = "windows")]
@@ -675,6 +683,12 @@ fn build_browser_window(
     // Late-bound slot for `new_tab` (filled once it exists); shared with
     // close_tab (replaces a closed last tab) and the popup opener.
     let new_tab_slot: Rc<RefCell<Option<NewTabCallback>>> = Rc::new(RefCell::new(None));
+
+    // Late-bound adopter for a WebKit-created related view (window.open /
+    // target=_blank). It runs synchronously inside the engine's create signal
+    // so it can return the new view to WebKit.
+    #[cfg(target_os = "linux")]
+    let related_tab_slot: Rc<RefCell<Option<RelatedTabCallback>>> = Rc::new(RefCell::new(None));
 
     let close_tab: Rc<dyn Fn(usize)> = {
         let new_tab_slot = Rc::downgrade(&new_tab_slot);
@@ -1406,9 +1420,9 @@ fn build_browser_window(
         })
     };
 
-    // Popup opener with late binding: `new_tab` needs it at creation time,
-    // but it needs `new_tab` to open the URL. Resolved via slot + idle to
-    // also avoid re-entrancy inside WebKit's `create` signal.
+    // Servo has no popup creation path yet, so its `wire_view` keeps the old
+    // URL callback. Linux uses `open_popup` below instead.
+    #[cfg(not(target_os = "linux"))]
     let open_in_new_tab: Rc<dyn Fn(String)> = {
         // Weak: new_tab owns this closure, and the slot owns new_tab.
         let new_tab_slot = Rc::downgrade(&new_tab_slot);
@@ -1423,6 +1437,23 @@ fn build_browser_window(
                     new_tab(Some(&url));
                 }
             });
+        })
+    };
+
+    // Adopts a WebKit-created related view as a tab synchronously from the
+    // create signal. The callback itself must not load the URL: WebKit
+    // continues the original navigation (GET, POST body, headers) in the
+    // related view it receives back.
+    #[cfg(target_os = "linux")]
+    let open_popup: OpenPopup = {
+        // Weak: the slot owns the adopter, which owns make_view; a strong
+        // edge here would keep every closed window alive.
+        let related_tab_slot = Rc::downgrade(&related_tab_slot);
+
+        Rc::new(move |opener: &View, uri: Option<String>| {
+            let slot = related_tab_slot.upgrade()?;
+            let adopter = slot.borrow().clone()?;
+            adopter(opener, uri)
         })
     };
 
@@ -1456,11 +1487,16 @@ fn build_browser_window(
     // Creates and wires one tab's engine view. Shared by `new_tab` and by
     // reactivating a suspended tab: both need the same page configuration,
     // input hooks and signal handlers bound to that tab's id.
-    let make_view: Rc<dyn Fn(usize) -> View> = {
+    let make_view: Rc<dyn Fn(usize, Option<View>) -> View> = {
         let state = state.clone();
         let gesture_handle_slot = gesture_handle_slot.clone();
         let engine_session = engine_session.clone();
+        #[cfg(not(target_os = "linux"))]
         let open_in_new_tab = open_in_new_tab.clone();
+        #[cfg(target_os = "linux")]
+        let open_popup = open_popup.clone();
+        #[cfg(target_os = "linux")]
+        let close_tab = Rc::downgrade(&close_tab);
         let show_notification = show_notification.clone();
         let clipboard_reads = clipboard_reads.clone();
         #[cfg(target_os = "linux")]
@@ -1474,7 +1510,7 @@ fn build_browser_window(
         let tabbar_slot = Rc::downgrade(&tabbar_slot);
         let window_history = window_history.clone();
 
-        Rc::new(move |id: usize| -> View {
+        Rc::new(move |id: usize, prebuilt: Option<View>| -> View {
             let (developer_tools, hardware_acceleration) = {
                 let settings = state.settings.borrow();
 
@@ -1486,11 +1522,15 @@ fn build_browser_window(
 
             // The page is built by the session, not by the window: this is the
             // seam's creation point, and the only place the interface used to
-            // assemble an engine view itself.
-            let web_view = engine_session.view(&ViewConfig {
-                developer_tools,
-                hardware_acceleration,
-            });
+            // assemble an engine view itself. A related view was already built
+            // by the session and is only wired here.
+            let web_view = match prebuilt {
+                Some(view) => view,
+                None => engine_session.view(&ViewConfig {
+                    developer_tools,
+                    hardware_acceleration,
+                }),
+            };
 
             web_view.set_hexpand(true);
             web_view.set_vexpand(true);
@@ -1557,9 +1597,21 @@ fn build_browser_window(
                 Rc::new(crate::ui::auth::prompt);
 
             #[cfg(target_os = "linux")]
+            let close_page: Rc<dyn Fn()> = {
+                let close_tab = close_tab.clone();
+
+                Rc::new(move || {
+                    if let Some(close_tab) = close_tab.upgrade() {
+                        close_tab(id);
+                    }
+                })
+            };
+
+            #[cfg(target_os = "linux")]
             BrowserEngine::wire_view(
                 &web_view,
-                open_in_new_tab.clone(),
+                open_popup.clone(),
+                close_page,
                 show_notification.clone(),
                 on_authenticate,
                 permissions,
@@ -1979,7 +2031,7 @@ fn build_browser_window(
                 content.remove(&placeholder);
             }
 
-            let view = make_view(id);
+            let view = make_view(id, None);
 
             view.set_zoom_level(zoom);
 
@@ -2201,12 +2253,17 @@ fn build_browser_window(
 
     *free_memory_slot.borrow_mut() = Some(free_memory.clone());
 
-    let new_tab: NewTabCallback = {
+    // Core tab creation shared by normal new tabs and popup/adopted related
+    // views. `prebuilt` is an already-constructed related view; `load_uri` is
+    // false then because WebKit itself continues the original navigation
+    // (including a POST body) in that view.
+    let open_tab: OpenTab = {
         let tabs = tabs.clone();
         let next_id = next_id.clone();
         let active_id = active_id.clone();
         let top_stack = top_stack.clone();
         let current_web_view = current_web_view.clone();
+        let make_view = make_view.clone();
 
         let tabbar_slot = Rc::downgrade(&tabbar_slot);
         let toolbar_slot = Rc::downgrade(&toolbar_slot);
@@ -2232,227 +2289,276 @@ fn build_browser_window(
         let suspend_tab = Rc::downgrade(&suspend_tab);
         let free_memory = Rc::downgrade(&free_memory);
 
-        Rc::new(move |starting_uri: Option<&str>| {
-            let id = next_id.get();
+        Rc::new(
+            move |starting_uri: Option<&str>,
+                  prebuilt: Option<View>,
+                  load_starting_uri: bool|
+                  -> (usize, View) {
+                let id = next_id.get();
 
-            next_id.set(id + 1);
+                next_id.set(id + 1);
 
-            let content = Stack::new();
+                let content = Stack::new();
 
-            content.set_hexpand(true);
-            content.set_vexpand(true);
-            content.set_halign(gtk::Align::Fill);
-            content.set_valign(gtk::Align::Fill);
-            content.set_transition_type(StackTransitionType::None);
+                content.set_hexpand(true);
+                content.set_vexpand(true);
+                content.set_halign(gtk::Align::Fill);
+                content.set_valign(gtk::Align::Fill);
+                content.set_transition_type(StackTransitionType::None);
 
-            let web_view = make_view(id);
+                let web_view = make_view(id, prebuilt);
 
-            content.add_named(web_view.widget(), Some("web"));
+                content.add_named(web_view.widget(), Some("web"));
 
-            // Wrapped once: pages store these, so they must not hold
-            // `navigate_tab` (-> `top_stack`) or `close_tab` strongly.
-            let local_navigate_tab: Rc<dyn Fn(usize, String)> = {
-                let navigate_tab = navigate_tab.clone();
+                // Wrapped once: pages store these, so they must not hold
+                // `navigate_tab` (-> `top_stack`) or `close_tab` strongly.
+                let local_navigate_tab: Rc<dyn Fn(usize, String)> = {
+                    let navigate_tab = navigate_tab.clone();
 
-                Rc::new(move |id, input| {
-                    if let Some(navigate_tab) = navigate_tab.upgrade() {
+                    Rc::new(move |id, input| {
+                        if let Some(navigate_tab) = navigate_tab.upgrade() {
+                            navigate_tab(id, input);
+                        }
+                    })
+                };
+
+                let local_close_tab: Rc<dyn Fn(usize)> = {
+                    let close_tab = close_tab.clone();
+
+                    Rc::new(move |id| {
+                        if let Some(close_tab) = close_tab.upgrade() {
+                            close_tab(id);
+                        }
+                    })
+                };
+
+                let local_search = {
+                    let navigate_tab = local_navigate_tab.clone();
+
+                    Rc::new(move |input: String| {
                         navigate_tab(id, input);
+                    })
+                };
+
+                let local_about = {
+                    let navigate_tab = local_navigate_tab.clone();
+
+                    Rc::new(move || {
+                        navigate_tab(id, "axys://about".to_string());
+                    })
+                };
+
+                let local_downloads = {
+                    let navigate_tab = local_navigate_tab.clone();
+
+                    Rc::new(move || {
+                        navigate_tab(id, "axys://downloads".to_string());
+                    })
+                };
+
+                let local_history = {
+                    let navigate_tab = local_navigate_tab.clone();
+
+                    Rc::new(move || {
+                        navigate_tab(id, "axys://history".to_string());
+                    })
+                };
+
+                let local_clear_browsing_data = window_clear.clone();
+
+                let build_page: PageBuilder = {
+                    let local_search = local_search.clone();
+                    let local_about = local_about.clone();
+                    let local_downloads = local_downloads.clone();
+                    let local_history = local_history.clone();
+                    let local_clear_browsing_data = local_clear_browsing_data.clone();
+                    let local_close_tab = local_close_tab.clone();
+                    let window_history = window_history.clone();
+                    let tab_rows = tab_rows.clone();
+                    let on_tool = on_tool.clone();
+                    let zoom_level = zoom_level.clone();
+                    let show_picker = show_picker.clone();
+                    #[cfg(target_os = "linux")]
+                    let window_permissions = window_permissions.clone();
+                    let state = state.clone();
+                    let downloads = downloads.clone();
+                    let on_private = on_private.clone();
+                    let suspend_tab = suspend_tab.clone();
+                    let free_memory = free_memory.clone();
+
+                    Rc::new(move |uri: &str| {
+                        let local_suspend_tab: Rc<dyn Fn(usize)> = {
+                            let suspend_tab = suspend_tab.clone();
+
+                            Rc::new(move |id| {
+                                if let Some(suspend_tab) = suspend_tab.upgrade() {
+                                    suspend_tab(id);
+                                }
+                            })
+                        };
+                        let local_free_memory: Rc<dyn Fn()> = {
+                            let free_memory = free_memory.clone();
+
+                            Rc::new(move || {
+                                if let Some(free_memory) = free_memory.upgrade() {
+                                    free_memory();
+                                }
+                            })
+                        };
+
+                        router::route(
+                            uri,
+                            PageCallbacks {
+                                on_search: local_search.clone(),
+                                on_private: on_private.clone(),
+                                on_about: local_about.clone(),
+                                on_downloads: local_downloads.clone(),
+                                on_history: local_history.clone(),
+                                on_clear_browsing_data: local_clear_browsing_data.clone(),
+                                history: window_history.clone(),
+                                #[cfg(target_os = "linux")]
+                                permissions: window_permissions.clone(),
+                                tab_rows: tab_rows.clone(),
+                                on_close_tab: local_close_tab.clone(),
+                                on_suspend_tab: local_suspend_tab.clone(),
+                                on_free_memory: local_free_memory.clone(),
+                                on_tool: on_tool.clone(),
+                                zoom_level: zoom_level.clone(),
+                                show_picker: show_picker.clone(),
+                            },
+                            state.clone(),
+                            downloads.clone(),
+                        )
+                    })
+                };
+
+                page_builders.borrow_mut().insert(id, build_page.clone());
+
+                // Private windows open a normal new tab too; private mode is
+                // indicated by the window title and menu, not a landing page.
+                let first_uri = starting_uri
+                    .map(|uri| uri.to_string())
+                    .unwrap_or_else(|| "axys://newtab".to_string());
+
+                // A non-internal starting URI (popup, `window.open`, reopened
+                // tab) must actually load in the web child; otherwise the tab
+                // would sit on the blank New Tab page and never navigate.
+                let internal_page = router::page_name(&first_uri);
+
+                let first_page = internal_page.unwrap_or("web");
+
+                // Only the initial internal page is built now; the rest are
+                // constructed lazily by `navigate_tab` on first visit.
+                if let Some(page) = internal_page
+                    && let Some(widget) = build_page(&first_uri)
+                {
+                    content.add_named(&widget, Some(page));
+                }
+
+                content.set_visible_child_name(first_page);
+
+                let tab_name = format!("tab-{id}");
+
+                top_stack.add_named(&content, Some(&tab_name));
+
+                let mut tab = Tab::new(id, content.clone(), web_view.clone());
+
+                tab.uri = first_uri.clone();
+
+                tab.title = router::page_title(&first_uri);
+
+                tab.history = vec![first_uri.clone()];
+
+                tab.history_index = 0;
+
+                tabs.borrow_mut().push(tab);
+
+                active_id.set(id);
+
+                top_stack.set_visible_child(&content);
+
+                if internal_page.is_none() {
+                    *current_web_view.borrow_mut() = Some(web_view.clone());
+
+                    if load_starting_uri {
+                        BrowserEngine::load(&web_view, &first_uri);
                     }
-                })
-            };
 
-            let local_close_tab: Rc<dyn Fn(usize)> = {
-                let close_tab = close_tab.clone();
+                    begin_web_load(&tabs, id, &web_view, &first_uri);
+                } else {
+                    *current_web_view.borrow_mut() = None;
+                }
 
-                Rc::new(move |id| {
-                    if let Some(close_tab) = close_tab.upgrade() {
-                        close_tab(id);
-                    }
-                })
-            };
+                if let Some(slot) = toolbar_slot.upgrade()
+                    && let Some(toolbar) = slot.borrow().as_ref()
+                {
+                    toolbar.address.set_text(address_text_for(&first_uri));
 
-            let local_search = {
-                let navigate_tab = local_navigate_tab.clone();
+                    toolbar.set_loading(false);
 
-                Rc::new(move |input: String| {
-                    navigate_tab(id, input);
-                })
-            };
+                    toolbar.set_navigation_state(false, false);
+                }
 
-            let local_about = {
-                let navigate_tab = local_navigate_tab.clone();
+                if let Some(slot) = bookmark_bar_slot.upgrade()
+                    && let Some(bookmark_bar) = slot.borrow().as_ref()
+                {
+                    bookmark_bar.refresh();
+                }
 
-                Rc::new(move || {
-                    navigate_tab(id, "axys://about".to_string());
-                })
-            };
+                if let Some(slot) = tabbar_slot.upgrade()
+                    && let Some(tabbar) = slot.borrow().as_ref()
+                {
+                    tabbar.refresh(&tabs.borrow(), id);
+                }
 
-            let local_downloads = {
-                let navigate_tab = local_navigate_tab.clone();
+                (id, web_view)
+            },
+        )
+    };
 
-                Rc::new(move || {
-                    navigate_tab(id, "axys://downloads".to_string());
-                })
-            };
+    let new_tab: NewTabCallback = {
+        let open_tab = open_tab.clone();
 
-            let local_history = {
-                let navigate_tab = local_navigate_tab.clone();
-
-                Rc::new(move || {
-                    navigate_tab(id, "axys://history".to_string());
-                })
-            };
-
-            let local_clear_browsing_data = window_clear.clone();
-
-            let build_page: PageBuilder = {
-                let local_search = local_search.clone();
-                let local_about = local_about.clone();
-                let local_downloads = local_downloads.clone();
-                let local_history = local_history.clone();
-                let local_clear_browsing_data = local_clear_browsing_data.clone();
-                let local_close_tab = local_close_tab.clone();
-                let window_history = window_history.clone();
-                let tab_rows = tab_rows.clone();
-                let on_tool = on_tool.clone();
-                let zoom_level = zoom_level.clone();
-                let show_picker = show_picker.clone();
-                #[cfg(target_os = "linux")]
-                let window_permissions = window_permissions.clone();
-                let state = state.clone();
-                let downloads = downloads.clone();
-                let on_private = on_private.clone();
-                let suspend_tab = suspend_tab.clone();
-                let free_memory = free_memory.clone();
-
-                Rc::new(move |uri: &str| {
-                    let local_suspend_tab: Rc<dyn Fn(usize)> = {
-                        let suspend_tab = suspend_tab.clone();
-
-                        Rc::new(move |id| {
-                            if let Some(suspend_tab) = suspend_tab.upgrade() {
-                                suspend_tab(id);
-                            }
-                        })
-                    };
-                    let local_free_memory: Rc<dyn Fn()> = {
-                        let free_memory = free_memory.clone();
-
-                        Rc::new(move || {
-                            if let Some(free_memory) = free_memory.upgrade() {
-                                free_memory();
-                            }
-                        })
-                    };
-
-                    router::route(
-                        uri,
-                        PageCallbacks {
-                            on_search: local_search.clone(),
-                            on_private: on_private.clone(),
-                            on_about: local_about.clone(),
-                            on_downloads: local_downloads.clone(),
-                            on_history: local_history.clone(),
-                            on_clear_browsing_data: local_clear_browsing_data.clone(),
-                            history: window_history.clone(),
-                            #[cfg(target_os = "linux")]
-                            permissions: window_permissions.clone(),
-                            tab_rows: tab_rows.clone(),
-                            on_close_tab: local_close_tab.clone(),
-                            on_suspend_tab: local_suspend_tab.clone(),
-                            on_free_memory: local_free_memory.clone(),
-                            on_tool: on_tool.clone(),
-                            zoom_level: zoom_level.clone(),
-                            show_picker: show_picker.clone(),
-                        },
-                        state.clone(),
-                        downloads.clone(),
-                    )
-                })
-            };
-
-            page_builders.borrow_mut().insert(id, build_page.clone());
-
-            // Private windows open a normal new tab too; private mode is
-            // indicated by the window title and menu, not a landing page.
-            let first_uri = starting_uri
-                .map(|uri| uri.to_string())
-                .unwrap_or_else(|| "axys://newtab".to_string());
-
-            // A non-internal starting URI (popup, `window.open`, reopened
-            // tab) must actually load in the web child; otherwise the tab
-            // would sit on the blank New Tab page and never navigate.
-            let internal_page = router::page_name(&first_uri);
-
-            let first_page = internal_page.unwrap_or("web");
-
-            // Only the initial internal page is built now; the rest are
-            // constructed lazily by `navigate_tab` on first visit.
-            if let Some(page) = internal_page
-                && let Some(widget) = build_page(&first_uri)
-            {
-                content.add_named(&widget, Some(page));
-            }
-
-            content.set_visible_child_name(first_page);
-
-            let tab_name = format!("tab-{id}");
-
-            top_stack.add_named(&content, Some(&tab_name));
-
-            let mut tab = Tab::new(id, content.clone(), web_view.clone());
-
-            tab.uri = first_uri.clone();
-
-            tab.title = router::page_title(&first_uri);
-
-            tab.history = vec![first_uri.clone()];
-
-            tab.history_index = 0;
-
-            tabs.borrow_mut().push(tab);
-
-            active_id.set(id);
-
-            top_stack.set_visible_child(&content);
-
-            if internal_page.is_none() {
-                *current_web_view.borrow_mut() = Some(web_view.clone());
-
-                BrowserEngine::load(&web_view, &first_uri);
-
-                begin_web_load(&tabs, id, &web_view, &first_uri);
-            } else {
-                *current_web_view.borrow_mut() = None;
-            }
-
-            if let Some(slot) = toolbar_slot.upgrade()
-                && let Some(toolbar) = slot.borrow().as_ref()
-            {
-                toolbar.address.set_text(address_text_for(&first_uri));
-
-                toolbar.set_loading(false);
-
-                toolbar.set_navigation_state(false, false);
-            }
-
-            if let Some(slot) = bookmark_bar_slot.upgrade()
-                && let Some(bookmark_bar) = slot.borrow().as_ref()
-            {
-                bookmark_bar.refresh();
-            }
-
-            if let Some(slot) = tabbar_slot.upgrade()
-                && let Some(tabbar) = slot.borrow().as_ref()
-            {
-                tabbar.refresh(&tabs.borrow(), id);
-            }
-
-            id
-        })
+        Rc::new(move |starting_uri: Option<&str>| open_tab(starting_uri, None, true).0)
     };
 
     *new_tab_slot.borrow_mut() = Some(new_tab.clone());
+
+    // Adopter registered for WebKit's create signal: builds the related view
+    // from the originating view, wires it as a real tab and returns it
+    // synchronously. It never loads the target URI itself, so the engine keeps
+    // the original request method, body and headers.
+    #[cfg(target_os = "linux")]
+    {
+        let open_tab = open_tab.clone();
+        let engine_session = engine_session.clone();
+        let state = state.clone();
+
+        let adopter: RelatedTabCallback = Rc::new(move |opener: &View, uri: Option<String>| {
+            let (developer_tools, hardware_acceleration) = {
+                let settings = state.settings.borrow();
+
+                (
+                    settings.developer_tools && !private_mode,
+                    settings.hardware_acceleration,
+                )
+            };
+
+            let related = engine_session.related_view(
+                opener,
+                &ViewConfig {
+                    developer_tools,
+                    hardware_acceleration,
+                },
+            );
+            let first_uri = uri.unwrap_or_else(|| "about:blank".to_string());
+            let (_, view) = open_tab(Some(&first_uri), Some(related), false);
+
+            Some(view)
+        });
+
+        *related_tab_slot.borrow_mut() = Some(adopter);
+    }
 
     // Page-scoped tool callbacks (`win.view-source`, `win.zoom-*`) and the
     // system "open downloads folder" action.
@@ -3384,6 +3490,8 @@ fn build_browser_window(
         // and window.open() / target=_blank / OAuth popups could never open
         // a tab. Released on close to break the ownership cycle.
         let new_tab_slot = new_tab_slot.clone();
+        #[cfg(target_os = "linux")]
+        let related_tab_slot = related_tab_slot.clone();
 
         // The chrome widgets store callbacks that close over their own
         // slots (TabBar.on_select -> select_tab -> tabbar_slot, Toolbar's
@@ -3405,6 +3513,8 @@ fn build_browser_window(
             let _keep_alive_settings = settings_refresh.clone();
 
             new_tab_slot.borrow_mut().take();
+            #[cfg(target_os = "linux")]
+            related_tab_slot.borrow_mut().take();
             suspend_slot.borrow_mut().take();
             reactivate_slot.borrow_mut().take();
             free_memory_slot.borrow_mut().take();
