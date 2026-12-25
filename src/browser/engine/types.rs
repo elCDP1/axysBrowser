@@ -28,7 +28,9 @@ pub enum SandboxStatus {
     Active,
     /// The backend's sandbox is switched off.
     Disabled,
-    /// The backend has no web-content sandbox to report.
+    /// The backend has no web-content sandbox to report. Only the Windows
+    /// backend constructs it; on Linux nothing reports it in production.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     NotApplicable,
 }
 
