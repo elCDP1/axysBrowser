@@ -9,12 +9,9 @@ use crate::browser::history::HistoryManager;
 /// it is invoked from here or from the hamburger menu.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ToolAction {
-    ZoomIn,
-    ZoomOut,
-    ZoomReset,
-    OpenBookmarks,
-    OpenResources,
-    OpenDownloadsFolder,
+    Bookmarks,
+    Resources,
+    DownloadsFolder,
 }
 
 pub struct ToolsDeps {
@@ -24,8 +21,6 @@ pub struct ToolsDeps {
     pub history: HistoryManager,
     /// Runs a page/system action (maps to a `win.*` action).
     pub on_tool: Rc<dyn Fn(ToolAction)>,
-    /// Current zoom level of the active web view, if any.
-    pub zoom_level: Rc<dyn Fn() -> Option<f64>>,
 }
 
 fn section_title(key: &str) -> Label {
@@ -91,7 +86,6 @@ pub fn build_tools(deps: ToolsDeps) -> ScrolledWindow {
         on_clear_browsing_data,
         history,
         on_tool,
-        zoom_level,
     } = deps;
 
     let page = Box::new(Orientation::Vertical, 14);
@@ -153,81 +147,65 @@ pub fn build_tools(deps: ToolsDeps) -> ScrolledWindow {
     browser_row.append(&history_button);
     browser_row.append(&tool_button(
         "tools.bookmarks",
-        ToolAction::OpenBookmarks,
+        ToolAction::Bookmarks,
         &on_tool,
     ));
     browser_row.append(&tool_button(
         "tools.resources",
-        ToolAction::OpenResources,
+        ToolAction::Resources,
         &on_tool,
     ));
 
     page.append(&browser_row);
 
     /*
-     * Zoom for the active tab's page. View source and the inspector are not
-     * listed here on purpose: this is a local `axys://` page, so those
-     * actions belong to the web content itself (hamburger menu and the
-     * WebView's right-click menu), not to a page about the browser.
+     * Keyboard shortcuts reference. Static, real browser behaviour: every
+     * row below is wired in ui::shortcuts.
      */
-    page.append(&section_title("tools.page"));
+    page.append(&section_title("tools.shortcuts"));
 
-    let zoom_row = Box::new(Orientation::Horizontal, 8);
+    let shortcuts = [
+        ("Ctrl+T", "tools.shortcut_new_tab"),
+        ("Ctrl+W", "tools.shortcut_close_tab"),
+        ("Ctrl+Shift+T", "tools.shortcut_reopen_tab"),
+        ("Ctrl+Tab", "tools.shortcut_next_tab"),
+        ("Ctrl+L", "tools.shortcut_address"),
+        ("Ctrl+R", "tools.shortcut_reload"),
+        ("Ctrl+F", "tools.shortcut_find"),
+        ("Ctrl+P", "tools.shortcut_print"),
+        ("Ctrl+S", "tools.shortcut_save_page"),
+        ("Ctrl+U", "tools.shortcut_view_source"),
+        ("Ctrl+D", "tools.shortcut_bookmark_page"),
+        ("Ctrl+H", "tools.shortcut_history"),
+        ("Ctrl+J", "tools.shortcut_downloads"),
+        ("Ctrl+Shift+O", "tools.shortcut_bookmarks"),
+        ("Ctrl+Shift+Del", "tools.shortcut_clear_data"),
+        ("Ctrl+Shift+N", "tools.shortcut_private"),
+    ];
 
-    let zoom_label = Label::new(None);
+    let shortcuts_grid = gtk::Grid::new();
 
-    zoom_label.set_halign(gtk::Align::Start);
+    shortcuts_grid.set_row_spacing(6);
+    shortcuts_grid.set_column_spacing(18);
 
-    let update_zoom = {
-        let zoom_label = zoom_label.clone();
-        let zoom_level = zoom_level.clone();
+    for (row_index, (keys, key)) in shortcuts.into_iter().enumerate() {
+        let keys_label = Label::new(Some(keys));
 
-        Rc::new(move || {
-            let percent = zoom_level()
-                .map(|level| (level * 100.0).round() as i64)
-                .unwrap_or(100);
+        keys_label.add_css_class("title-3");
+        keys_label.set_halign(gtk::Align::Start);
 
-            zoom_label.set_text(&rust_i18n::t!("tools.zoom_level", percent = percent));
-        })
-    };
+        let description = Label::new(Some(&rust_i18n::t!(key)));
 
-    zoom_row.append(&zoom_label);
+        description.add_css_class("dim-label");
+        description.set_halign(gtk::Align::Start);
 
-    // Show the current level immediately, not only after the first click.
-    update_zoom();
-
-    {
-        let update_zoom = update_zoom.clone();
-
-        // The page is built once and reused for the life of the tab; re-read
-        // the zoom every time it becomes visible so a level changed by
-        // Ctrl+scroll or the menu is never shown stale on return.
-        page.connect_map(move |_| update_zoom());
+        shortcuts_grid.attach(&keys_label, 0, row_index as i32, 1, 1);
+        shortcuts_grid.attach(&description, 1, row_index as i32, 1, 1);
     }
 
-    for (key, action) in [
-        ("tools.zoom_out", ToolAction::ZoomOut),
-        ("tools.zoom_reset", ToolAction::ZoomReset),
-        ("tools.zoom_in", ToolAction::ZoomIn),
-    ] {
-        let button = Button::with_label(&rust_i18n::t!(key));
+    page.append(&shortcuts_grid);
 
-        {
-            let on_tool = on_tool.clone();
-            let update_zoom = update_zoom.clone();
-
-            button.connect_clicked(move |_| {
-                on_tool(action);
-
-                // Re-read the level right after the action ran.
-                update_zoom();
-            });
-        }
-
-        zoom_row.append(&button);
-    }
-
-    page.append(&zoom_row);
+    page.append(&Separator::new(Orientation::Horizontal));
 
     /*
      * System.
@@ -236,7 +214,7 @@ pub fn build_tools(deps: ToolsDeps) -> ScrolledWindow {
 
     page.append(&tool_button(
         "tools.open_downloads_folder",
-        ToolAction::OpenDownloadsFolder,
+        ToolAction::DownloadsFolder,
         &on_tool,
     ));
 

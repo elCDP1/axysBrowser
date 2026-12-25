@@ -11,13 +11,30 @@ use std::rc::Rc;
 
 use crate::browser::engine::{AuthPrompt, Credentials, View};
 
-pub fn prompt(view: &View, prompt: AuthPrompt) {
+/// Like [`prompt_with_done`], but calls `on_done` exactly once when the dialog closes
+/// (or was never shown). The memory governor uses this to keep the tab out
+/// of automatic suspension while a sign-in prompt is open.
+pub fn prompt_with_done(view: &View, prompt: AuthPrompt, on_done: Rc<dyn Fn()>) {
     let Some(parent) = view
         .root()
         .and_then(|root| root.downcast::<gtk::Window>().ok())
     else {
         prompt.answer(None);
+        on_done();
         return;
+    };
+
+    let dialog_guard = crate::browser::dialogs::DialogGuard::new();
+    let done_called = Rc::new(Cell::new(false));
+    let finish: Rc<dyn Fn()> = {
+        let done_called = done_called.clone();
+        let on_done = on_done.clone();
+
+        Rc::new(move || {
+            if !done_called.replace(true) {
+                on_done();
+            }
+        })
     };
 
     let host = prompt.host().to_string();
@@ -167,6 +184,9 @@ pub fn prompt(view: &View, prompt: AuthPrompt) {
             if let Some(id) = destroy_handler.borrow_mut().take() {
                 view.disconnect(id);
             }
+
+            let _keep_guard = &dialog_guard;
+            finish();
 
             gtk::glib::Propagation::Proceed
         });

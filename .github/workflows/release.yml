@@ -1,8 +1,13 @@
 name: Release
 
-# A tag is the only thing that publishes, and the binary attached to the
-# release is built here from the tagged commit: no local credentials and no
-# asset that only exists on a contributor's machine.
+# A tag on `main` is the only thing that publishes. The release is built from
+# the tagged commit: the Linux binary on `main`, and the Windows setup EXE,
+# portable ZIP and SHA-256 files from the exact Windows commit recorded in
+# `.github/windows-release-sha` on the tagged commit. The workflow verifies
+# that the pinned commit belongs to the `windows` branch history and that both
+# branches carry the tag version. No local credentials, no hand-uploaded
+# assets. A tag whose version differs from either branch stops the release
+# before anything is built or published.
 on:
   push:
     tags: [ 'v*' ]
@@ -14,11 +19,17 @@ jobs:
   validate:
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      windows_sha: ${{ steps.version.outputs.windows_sha }}
 
     steps:
       - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
 
-      - name: Validate tag, Cargo.toml and README
+      - name: Validate tag, main version and matching windows branch
+        id: version
         run: |
           set -euo pipefail
 
@@ -26,7 +37,7 @@ jobs:
           cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
           # The status line wraps the version in backticks and continues with
           # a period; take the semver itself instead of parsing fields.
-          readme_version="$(grep -m1 '^> Status:' README.md | grep -oE '[0-9]+\.[0-9]+\.[0-9]+' | head -n1)"
+          readme_version="$(sed -nE 's/^> Status:[^0-9]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' README.md | head -n1)"
 
           test -n "$cargo_version"
           test "$version" = "$cargo_version" || {
@@ -38,18 +49,59 @@ jobs:
             exit 1
           }
 
-          echo "Version $cargo_version is consistent"
+          git fetch --no-tags origin \
+            '+refs/heads/main:refs/remotes/origin/main' \
+            '+refs/heads/windows:refs/remotes/origin/windows'
+          if ! git merge-base --is-ancestor HEAD origin/main; then
+            echo "Tag $GITHUB_REF_NAME is not on the main branch" >&2
+            exit 1
+          fi
+
+          mapping='.github/windows-release-sha'
+          test -f "$mapping" || {
+            echo "Missing $mapping: a release tag must pin the exact Windows commit" >&2
+            exit 1
+          }
+          windows_sha="$(tr -d '[:space:]' < "$mapping")"
+          if [[ ! "$windows_sha" =~ ^[0-9a-f]{40}$ ]]; then
+            echo "$mapping must contain one full lowercase 40-character commit SHA (got '$windows_sha')" >&2
+            exit 1
+          fi
+          if ! git cat-file -e "$windows_sha^{commit}" 2>/dev/null; then
+            echo "Pinned Windows commit $windows_sha is not in the repository" >&2
+            exit 1
+          fi
+          if ! git merge-base --is-ancestor "$windows_sha" origin/windows; then
+            echo "Pinned Windows commit $windows_sha is not part of the windows branch history" >&2
+            exit 1
+          fi
+          windows_version="$(git show "$windows_sha:Cargo.toml" | sed -n 's/^version = "\(.*\)"/\1/p' | head -n1)"
+          windows_readme="$(git show "$windows_sha:README.md" | sed -nE 's/^> Status:[^0-9]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' | head -n1)"
+          test "$windows_version" = "$version" || {
+            echo "windows branch Cargo.toml version '$windows_version' does not match tag version '$version'" >&2
+            exit 1
+          }
+          test "$windows_readme" = "$version" || {
+            echo "windows branch README status '$windows_readme' does not match tag version '$version'" >&2
+            exit 1
+          }
+
+          echo "Version $cargo_version is consistent on main and windows ($windows_sha)"
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "windows_sha=$windows_sha" >> "$GITHUB_OUTPUT"
 
   verify:
-    # This is the same gate a pull request runs, including the MSRV, lint,
+    # This is the same gate a pull request runs on main, including MSRV, lint,
     # GUI/sandbox smokes, release-profile build and dependency audit.
     uses: ./.github/workflows/ci.yml
 
-  publish:
+  publish-linux:
     needs: [validate, verify]
     runs-on: ubuntu-24.04
     # apt can consume most of a 30-minute window on a slow mirror.
     timeout-minutes: 60
+    env:
+      VERSION: ${{ needs.validate.outputs.version }}
 
     steps:
       - uses: actions/checkout@v7
@@ -64,29 +116,252 @@ jobs:
       - name: Build (release)
         run: cargo build --release --locked
 
-      - name: Package and verify the binary
+      - name: Package Linux binary, desktop archive, checksums and runtime dependencies
         run: |
           set -euo pipefail
-          version="${GITHUB_REF_NAME#v}"
-          asset="axysbrowser-${version}-x86_64-linux"
+          asset="axysbrowser-${VERSION}-x86_64-linux"
+          archive="${asset}.tar.gz"
+          deps="${asset}-runtime-deps.txt"
 
           install -m 0755 target/release/axysbrowser "$asset"
           sha256sum "$asset" > "$asset.sha256"
-          sha256sum -c "$asset.sha256"
 
-          echo "ASSET=$asset" >> "$GITHUB_ENV"
+          bash .github/package-linux-desktop.sh --binary target/release/axysbrowser --out target/dist
+          cp "target/dist/$archive" "$archive"
+          cp "target/dist/$archive.sha256" "$archive.sha256"
 
-      - name: Publish
+          {
+            echo "axysBrowser ${VERSION} - Linux x86_64 runtime dependencies"
+            echo "Built from commit ${GITHUB_SHA} on ubuntu-24.04"
+            echo
+            echo "Requires GTK 4.10+ and WebKitGTK 6.0 (2.52+). On Ubuntu 24.04:"
+            echo "  sudo apt-get install libgtk-4-1 libwebkitgtk-6.0-4 libjavascriptcoregtk-6.0-1"
+            echo
+            echo "Shared libraries reported by ldd on the build host:"
+            ldd target/release/axysbrowser | sed 's/^/  /'
+          } > "$deps"
+          sha256sum "$deps" > "$deps.sha256"
+
+          sha256sum -c "$asset.sha256" "$archive.sha256" "$deps.sha256"
+
+          {
+            echo "ASSET=$asset"
+            echo "ASSET_SHA=$asset.sha256"
+            echo "ARCHIVE=$archive"
+            echo "ARCHIVE_SHA=$archive.sha256"
+            echo "DEPS=$deps"
+            echo "DEPS_SHA=$deps.sha256"
+          } >> "$GITHUB_ENV"
+
+      - name: Publish Linux assets
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           set -euo pipefail
 
+          assets=("$ASSET" "$ASSET_SHA" "$ARCHIVE" "$ARCHIVE_SHA" "$DEPS" "$DEPS_SHA")
           if gh release view "$GITHUB_REF_NAME" > /dev/null 2>&1; then
-            gh release upload "$GITHUB_REF_NAME" "$ASSET" "$ASSET.sha256" --clobber
+            gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
           else
             gh release create "$GITHUB_REF_NAME" \
-              --title "axysBrowser ${GITHUB_REF_NAME#v}" \
+              --title "axysBrowser ${VERSION}" \
               --generate-notes \
-              "$ASSET" "$ASSET.sha256"
+              "${assets[@]}"
           fi
+
+  publish-windows:
+    needs: [validate, verify, publish-linux]
+    runs-on: windows-2022
+    # Servo compiles SpiderMonkey, ANGLE and several hundred crates on a cold
+    # cache (~15 min on this image); GTK4, the checks, smokes and Inno Setup
+    # follow.
+    timeout-minutes: 300
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_NET_RETRY: '5'
+      VERSION: ${{ needs.validate.outputs.version }}
+
+    steps:
+      - name: Check out the pinned windows commit
+        uses: actions/checkout@v7
+        with:
+          ref: ${{ needs.validate.outputs.windows_sha }}
+          fetch-depth: 1
+
+      - name: Verify the checked-out windows commit matches the tag
+        shell: bash
+        run: |
+          set -euo pipefail
+          windows_commit="$(git rev-parse HEAD)"
+          test "$windows_commit" = "${{ needs.validate.outputs.windows_sha }}" || {
+            echo "Checked-out commit $windows_commit is not the pinned Windows commit ${{ needs.validate.outputs.windows_sha }}" >&2
+            exit 1
+          }
+          cargo_version="$(sed -n 's/^version = "\(.*\)"/\1/p' Cargo.toml | head -n1)"
+          readme_version="$(sed -nE 's/^> Status:[^0-9]*([0-9]+\.[0-9]+\.[0-9]+).*/\1/p' README.md | head -n1)"
+          test "$cargo_version" = "$VERSION" || {
+            echo "windows branch Cargo.toml version '$cargo_version' does not match tag version '$VERSION'" >&2
+            exit 1
+          }
+          test "$readme_version" = "$VERSION" || {
+            echo "windows branch README status '$readme_version' does not match tag version '$VERSION'" >&2
+            exit 1
+          }
+          echo "WINDOWS_COMMIT=$windows_commit" >> "$GITHUB_ENV"
+          echo "Pinned Windows commit checked out: $windows_commit"
+
+      - name: Install native Windows Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+          components: rustfmt, clippy
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Keep in sync with .github/workflows/ci.yml.
+          key: axys-windows-servo-0.7
+          cache-on-failure: true
+
+      - name: Install NASM
+        # aws-lc-sys (TLS) assembles with NASM; CMake is already on the image.
+        run: |
+          choco install nasm --no-progress -y
+          if (Test-Path 'C:\ProgramData\chocolatey\bin\nasm.exe') {
+            'C:\ProgramData\chocolatey\bin' | Out-File -FilePath $env:GITHUB_PATH -Append
+          }
+
+      - name: Point bindgen at libclang
+        # mozangle generates the ANGLE bindings with bindgen, which loads
+        # libclang at build time.
+        shell: pwsh
+        run: |
+          $candidates = @('C:\Program Files\LLVM\bin', 'C:\Program Files (x86)\LLVM\bin')
+          foreach ($dir in $candidates) {
+            if (Test-Path (Join-Path $dir 'libclang.dll')) {
+              "LIBCLANG_PATH=$dir" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+              Write-Output "LIBCLANG_PATH=$dir"
+              break
+            }
+          }
+
+      - name: Install GTK4 for MSVC
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $headers = @{
+            Authorization = "Bearer $env:GH_TOKEN"
+            Accept        = 'application/vnd.github+json'
+          }
+          $release = Invoke-RestMethod -Headers $headers -Uri 'https://api.github.com/repos/wingtk/gvsbuild/releases/latest'
+          $asset = $release.assets |
+            Where-Object { $_.name -like 'GTK4_Gvsbuild_*_x64.zip' } |
+            Select-Object -First 1
+          if (-not $asset) {
+            throw 'the latest gvsbuild release has no GTK4_Gvsbuild_*_x64.zip asset'
+          }
+          Write-Output "GTK4 asset: $($asset.name)"
+          Invoke-WebRequest -Uri $asset.browser_download_url -OutFile 'C:\gtk4.zip'
+          Expand-Archive -Path 'C:\gtk4.zip' -DestinationPath 'C:\gtk' -Force
+          "PKG_CONFIG_PATH=C:\gtk\lib\pkgconfig" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          "C:\gtk\bin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
+
+      - name: Install Inno Setup 6.7.4
+        shell: pwsh
+        run: pwsh -NoProfile -File .github/install-inno.ps1
+
+      - name: Format
+        run: cargo fmt --all --check
+
+      - name: Compile every target (Servo backend, MSVC)
+        run: cargo check --locked --all-targets --target x86_64-pc-windows-msvc --message-format=short
+
+      - name: Clippy (Servo backend, MSVC)
+        run: cargo clippy --locked --all-targets --target x86_64-pc-windows-msvc -- -D warnings
+
+      - name: Test (Servo backend, MSVC)
+        timeout-minutes: 60
+        run: cargo test --locked --target x86_64-pc-windows-msvc
+
+      - name: Build (release, Servo backend)
+        run: cargo build --release --locked --target x86_64-pc-windows-msvc
+
+      - name: Package, build installer and verify the Windows payload
+        shell: bash
+        timeout-minutes: 30
+        run: bash .github/package-windows.sh --gtk /c/gtk
+
+      - name: Load smoke (packaged exe, Servo backend)
+        shell: bash
+        timeout-minutes: 20
+        run: bash .github/mem-smoke-windows.sh
+
+      - name: Rest memory ladder (packaged exe, Servo backend)
+        shell: bash
+        timeout-minutes: 10
+        run: bash .github/rest-smoke-windows.sh
+
+      - name: Suspend/reactivate (packaged exe, Servo backend)
+        shell: bash
+        timeout-minutes: 10
+        run: bash .github/suspend-smoke-windows.sh
+
+      - name: Mouse gestures and context menu (packaged exe, Servo backend)
+        shell: bash
+        timeout-minutes: 10
+        run: bash .github/gesture-smoke-windows.sh
+
+      - name: Installer smoke (install, URL delivery, upgrade, uninstall)
+        shell: pwsh
+        timeout-minutes: 20
+        run: pwsh -NoProfile -File .github/installer-smoke-windows.ps1
+
+      - name: Record Windows commit, SHA-256 checksums and build info
+        shell: bash
+        run: |
+          set -euo pipefail
+          out=target/dist
+          installer="axysbrowser-${VERSION}-x86_64-windows-setup.exe"
+          zip="axysbrowser-${VERSION}-x86_64-windows.zip"
+          info="axysbrowser-${VERSION}-x86_64-windows-build-info.txt"
+
+          test -f "$out/$installer"
+          test -f "$out/$zip"
+          cd "$out"
+          sha256sum -c "$installer.sha256" "$zip.sha256"
+
+          {
+            echo "axysBrowser ${VERSION} - Windows x86_64 build info"
+            echo "Tag commit (main): ${GITHUB_SHA}"
+            echo "Windows branch commit: ${WINDOWS_COMMIT}"
+            echo "Built on: windows-2022"
+            echo "Engine: Servo 0.7 (no-wgl, ANGLE)"
+            echo "Installer compiler: Inno Setup 6.7.4"
+            echo
+            sha256sum "$installer" "$zip"
+          } > "$info"
+          sha256sum "$info" > "$info.sha256"
+          cat "$info"
+
+      - name: Publish Windows installer, portable zip and checksums
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          cd target/dist
+          prefix="axysbrowser-${VERSION}-x86_64-windows"
+          assets=(
+            "${prefix}-setup.exe"
+            "${prefix}-setup.exe.sha256"
+            "${prefix}.zip"
+            "${prefix}.zip.sha256"
+            "${prefix}-build-info.txt"
+            "${prefix}-build-info.txt.sha256"
+          )
+          for asset in "${assets[@]}"; do
+            test -f "$asset" || { echo "missing Windows release asset: $asset" >&2; exit 1; }
+          done
+          gh release upload "$GITHUB_REF_NAME" "${assets[@]}" --clobber
+          echo "Uploaded Windows assets (commit ${WINDOWS_COMMIT}) to ${GITHUB_REF_NAME}"

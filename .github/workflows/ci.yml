@@ -179,8 +179,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Install GTK4 / WebKitGTK / Xvfb / xdotool
-        run: bash .github/install-deps.sh xvfb bubblewrap xdotool
+      - name: Install GTK4 / WebKitGTK / Xvfb / xdotool / desktop-file-utils
+        run: bash .github/install-deps.sh xvfb bubblewrap xdotool desktop-file-utils
 
       - name: Enable WebKit sandbox namespaces
         run: bash .github/enable-sandbox.sh
@@ -220,6 +220,9 @@ jobs:
 
       - name: Memory smoke under Xvfb (sandbox enabled)
         run: xvfb-run -a bash .github/mem-smoke.sh strict
+
+      - name: Desktop entry validation and per-user install
+        run: xvfb-run -a bash .github/desktop-smoke.sh
 
   release:
     # The distributed profile uses LTO and was never built in CI; a
@@ -273,7 +276,7 @@ jobs:
     runs-on: windows-2022
     # Servo compiles SpiderMonkey, ANGLE and several hundred crates on a cold
     # cache (~15 min on this image); GTK4 for MSVC is another download.
-    timeout-minutes: 240
+    timeout-minutes: 300
 
     env:
       CARGO_TERM_COLOR: always
@@ -408,11 +411,21 @@ jobs:
       - name: Build (release, Servo backend)
         run: cargo build --release --locked --target x86_64-pc-windows-msvc
 
-      - name: Package and verify the Windows zip
+      - name: Install Inno Setup 6.7.4
+        # Pinned release, SHA-256 and publisher signature checked by the script.
+        shell: pwsh
+        run: pwsh -NoProfile -File .github/install-inno.ps1
+
+      - name: Package, build installer and verify the Windows payload
         # The script targets Git Bash, which is what `bash` is on this runner.
         shell: bash
         timeout-minutes: 30
         run: bash .github/package-windows.sh --gtk /c/gtk
+
+      - name: Installer smoke (install, URL delivery, upgrade, uninstall)
+        shell: pwsh
+        timeout-minutes: 20
+        run: pwsh -NoProfile -File .github/installer-smoke-windows.ps1
 
       # Opening a window is not loading a page. The packaged build shipped once
       # with a Servo backend that dropped every navigation while the builder's

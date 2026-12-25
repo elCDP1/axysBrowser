@@ -46,16 +46,22 @@ cargo test --locked
 cargo build --release --locked
 bash .github/package-windows.sh --gtk /c/gtk
 bash .github/mem-smoke-windows.sh
+pwsh -NoProfile -File .github/installer-smoke-windows.ps1
 ```
 
-The last two stage the release directory and run the packaged executable, so a
-missing runtime DLL or a page that never loads fails here rather than in CI.
-The three `cargo` commands need no `--target` when the host is MSVC.
+`package-windows.sh` stages the release directory, builds the portable ZIP and
+compiles the setup EXE with Inno Setup 6.7.4 (`--iscc FILE` to choose `ISCC.exe`,
+or `--no-installer` when Inno Setup is not installed locally). The installer
+smoke and packaged smokes run the packaged executable, so a missing runtime DLL,
+a broken Default Programs registration, an install/uninstall leak or a page
+that never loads fails here rather than in CI. CI installs the pinned Inno
+Setup release with `.github/install-inno.ps1`; the three `cargo` commands need
+no `--target` when the host is MSVC.
 
 CI runs both platforms: formatting, clippy (`-D warnings`), tests and the Linux
 smokes, plus MSRV, lint and audit jobs; the `windows` job repeats fmt, clippy
 and tests for `x86_64-pc-windows-msvc`, builds the release binary, packages
-the zip and runs the packaged-exe load smoke.
+the ZIP and setup EXE, runs the packaged-exe smokes and the installer smoke.
 
 ## Branches and pull requests
 

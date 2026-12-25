@@ -47,6 +47,11 @@ pub struct SmokeContext {
     pub reactivate_tab: Rc<dyn Fn(usize)>,
     pub close_tab: Rc<dyn Fn(usize)>,
     pub close_window: Rc<dyn Fn()>,
+    /// Sets the persistent default page zoom (used by the Reset check).
+    pub set_default_zoom: Rc<dyn Fn(f64)>,
+    pub zoom_in: Rc<dyn Fn()>,
+    pub zoom_out: Rc<dyn Fn()>,
+    pub zoom_reset: Rc<dyn Fn()>,
     pub app: gtk::Application,
 }
 
@@ -79,6 +84,33 @@ fn view_of(tabs: &Rc<RefCell<Vec<Tab>>>, id: usize) -> Option<View> {
 
 fn scroll_position_of(view: &View, done: impl FnOnce(f64, f64) + 'static) {
     view.scroll_position(done);
+}
+
+/// Asks the page for its devicePixelRatio, retrying briefly until script
+/// answers. Page zoom changes this value, so it proves real content scaling.
+async fn device_pixel_ratio_of(view: &View) -> f64 {
+    type Sink = Rc<RefCell<Option<f64>>>;
+
+    for _ in 0..30 {
+        let slot: Sink = Rc::new(RefCell::new(None));
+        let sink = slot.clone();
+
+        view.device_pixel_ratio(move |ratio| {
+            *sink.borrow_mut() = Some(ratio);
+        });
+
+        if wait_until(Duration::from_millis(600), || slot.borrow().is_some()).await {
+            let ratio = slot.borrow().unwrap_or(0.0);
+
+            if ratio > 0.0 {
+                return ratio;
+            }
+        }
+
+        glib::timeout_future(Duration::from_millis(100)).await;
+    }
+
+    0.0
 }
 
 fn scroll_view_to(view: &View, x: f64, y: f64) {
@@ -247,12 +279,67 @@ async fn run(ctx: SmokeContext, base: String) {
         return;
     }
 
+    // Fresh profile: the first tab must start at exactly 100% zoom, and the
+    // page's devicePixelRatio must reflect it.
+    let initial_zoom = view_of(&ctx.tabs, first)
+        .map(|view| view.zoom_level())
+        .unwrap_or(0.0);
+    let initial_dpr = match view_of(&ctx.tabs, first) {
+        Some(view) => device_pixel_ratio_of(&view).await,
+        None => 0.0,
+    };
+
+    eprintln!("SUSPEND_SMOKE_PHASE phase=initial zoom={initial_zoom:.3} dpr={initial_dpr:.3}");
+
+    // Reset (Ctrl+0 / menu Reset) restores the configured default zoom, not
+    // a hard-coded 100%.
+    (ctx.set_default_zoom)(1.1);
+    (ctx.zoom_reset)();
+    glib::timeout_future(SETTLE).await;
+
+    let reset_zoom = view_of(&ctx.tabs, first)
+        .map(|view| view.zoom_level())
+        .unwrap_or(0.0);
+    let reset_dpr = match view_of(&ctx.tabs, first) {
+        Some(view) => device_pixel_ratio_of(&view).await,
+        None => 0.0,
+    };
+
+    eprintln!("SUSPEND_SMOKE_PHASE phase=reset zoom={reset_zoom:.3} dpr={reset_dpr:.3}");
+
+    (ctx.zoom_in)();
+    glib::timeout_future(SETTLE).await;
+    let in_zoom = view_of(&ctx.tabs, first)
+        .map(|view| view.zoom_level())
+        .unwrap_or(0.0);
+    eprintln!("SUSPEND_SMOKE_PHASE phase=zoom_in zoom={in_zoom:.3}");
+
+    (ctx.zoom_out)();
+    glib::timeout_future(SETTLE).await;
+    let out_zoom = view_of(&ctx.tabs, first)
+        .map(|view| view.zoom_level())
+        .unwrap_or(0.0);
+    eprintln!("SUSPEND_SMOKE_PHASE phase=zoom_out zoom={out_zoom:.3}");
+
+    (ctx.set_default_zoom)(1.0);
+    (ctx.zoom_reset)();
+    glib::timeout_future(SETTLE).await;
+    let reset_default_zoom = view_of(&ctx.tabs, first)
+        .map(|view| view.zoom_level())
+        .unwrap_or(0.0);
+    eprintln!("SUSPEND_SMOKE_PHASE phase=reset_default zoom={reset_default_zoom:.3}");
+
     // Give the tab a non-default zoom before suspending it.
     if let Some(view) = view_of(&ctx.tabs, first) {
         view.set_zoom_level(TEST_ZOOM);
     }
 
     glib::timeout_future(SETTLE).await;
+
+    let before_dpr = match view_of(&ctx.tabs, first) {
+        Some(view) => device_pixel_ratio_of(&view).await,
+        None => 0.0,
+    };
 
     if let Some(view) = view_of(&ctx.tabs, first) {
         scroll_view_to(&view, 0.0, SCROLL_TARGET);
@@ -298,7 +385,7 @@ async fn run(ctx: SmokeContext, base: String) {
     eprintln!(
         "SUSPEND_SMOKE_PHASE phase=loaded url={before_uri} view_url={before_uri} \
          title={C_TITLE} want={c_url} want_title={C_TITLE} history={} index={before_index} \
-         back={} forward={} contains_abc={} zoom={before_zoom:.3} scroll={before_scroll:.1}",
+         back={} forward={} contains_abc={} zoom={before_zoom:.3} dpr={before_dpr:.3} scroll={before_scroll:.1}",
         before_history.len(),
         usize::from(before_back),
         usize::from(before_forward),
@@ -317,6 +404,26 @@ async fn run(ctx: SmokeContext, base: String) {
         return;
     }
 
+    // An active tab is protected: asking to suspend it must leave it alive.
+    (ctx.suspend_tab)(second);
+
+    let active_untouched = ctx
+        .tabs
+        .borrow()
+        .iter()
+        .find(|tab| tab.id == second)
+        .is_some_and(|tab| !tab.is_suspended && tab.web_view.is_some());
+
+    if !active_untouched {
+        abort(&ctx, "active_protected");
+        return;
+    }
+
+    eprintln!(
+        "SUSPEND_SMOKE_PHASE phase=protected active_untouched={}",
+        usize::from(active_untouched)
+    );
+
     (ctx.suspend_tab)(first);
 
     if !wait_until(Duration::from_secs(5), || {
@@ -330,6 +437,9 @@ async fn run(ctx: SmokeContext, base: String) {
         abort(&ctx, "suspend_scroll");
         return;
     }
+
+    // Suspending an already suspended tab is a no-op.
+    (ctx.suspend_tab)(first);
 
     let (
         suspended,

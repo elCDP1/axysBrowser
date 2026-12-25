@@ -32,14 +32,21 @@ The three things that once blocked the port are settled:
   `--all-targets`) now compiles the crate with no errors.
 * **GTK4 for MSVC: shipped.** The job installs gvsbuild's GTK4, and
   `package-windows.sh` stages the runtime the binary links against — its DLLs,
-  the gdk-pixbuf loaders, the compiled GLib schemas and the Adwaita icon theme —
+  GLib's `gdbus.exe` session bus for single-instance URL forwarding, the
+  gdk-pixbuf loaders, the compiled GLib schemas and the Adwaita icon theme —
   and starts the staged exe before it accepts the payload, so a missing DLL
   fails CI instead of the user.
 * **Verification: in place.** The `windows` job runs on every push to
   `windows` and every PR into it: formatting, `cargo check --all-targets`,
   clippy with `-D warnings`, the unit tests, a release build, the packaging
-  script and the packaged exe's load smoke. "Green on Linux *and* Windows before
-  a commit" is enforced by CI rather than by hand.
+  script, the packaged exe's load/memory/suspend/gesture smokes and, since
+  1.3.1, the installer smoke (silent per-user install, Default Programs
+  registration, cold and running-instance URL delivery, the app-specific
+  `ms-settings:defaultapps?registeredAppUser=axysBrowser` route on Windows 11
+  with generic `ms-settings:defaultapps` fallback, upgrade, uninstall and
+  profile/unrelated-data preservation) using the pinned
+  Inno Setup 6.7.4. "Green on Linux *and* Windows before a commit" is enforced
+  by CI rather than by hand.
 
 This document is the report required before any engine work starts. It records
 what the repository contains today, how the code splits between shared, Linux
@@ -245,6 +252,16 @@ Both omissions that broke the hand-built zips are caught here: the ANGLE DLLs
 (without them the first page panicked in surfman's EGL bindings) and
 `share/icons` (without it a bookmark with no favicon resolved
 `web-browser-symbolic` to nothing and drew a missing-image icon).
+
+Since 1.3.1 the same script compiles `axysbrowser-<version>-x86_64-windows-setup.exe`
+with Inno Setup 6.7.4 from that verified staging directory. The setup is
+per-user, creates Start Menu and optional Desktop shortcuts, registers the app
+as a Default Programs candidate (RegisteredApplications, Capabilities and
+application-specific ProgIDs for `http`, `https`, `.htm`, `.html`) without
+touching `UserChoice`, and offers an unchecked final option to open
+`ms-settings:defaultapps`. `.github/installer-smoke-windows.ps1` tests the
+installer natively on CI; `.github/install-inno.ps1` pins the Inno Setup
+release by SHA-256 and publisher signature.
 
 **How Servo's surface gets inside that window.** GTK4 has no child-window
 embedding (no `GtkSocket`), and `GtkGLArea` only exposes GTK's own GL context,

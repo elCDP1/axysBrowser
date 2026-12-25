@@ -19,7 +19,7 @@ set -uo pipefail
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$root/Cargo.toml" | head -1)
 
-dir=${CARGO_TARGET_DIR:-$root/target}/dist/axysbrowser-$version-x86_64-windows
+dir=${AXYS_STAGE_DIR:-${CARGO_TARGET_DIR:-$root/target}/package/stage/axysbrowser-$version-x86_64-windows}
 exe=$dir/axysbrowser.exe
 
 if [ ! -f "$exe" ]; then

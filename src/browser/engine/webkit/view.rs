@@ -270,6 +270,33 @@ impl View {
         );
     }
 
+    /// Reads the page's `devicePixelRatio`. Page zoom is part of that value,
+    /// so a smoke test can prove the engine scaled real content, not only a
+    /// label. Returns 0.0 when script cannot be evaluated.
+    pub fn device_pixel_ratio(&self, done: impl FnOnce(f64) + 'static) {
+        type Sink = Rc<RefCell<Option<Box<dyn FnOnce(f64)>>>>;
+
+        let pending: Sink = Rc::new(RefCell::new(Some(Box::new(done))));
+        let inner = self.inner.clone();
+
+        inner.evaluate_javascript(
+            "String(window.devicePixelRatio || 1)",
+            None,
+            None,
+            gio::Cancellable::NONE,
+            move |result| {
+                let ratio = match result {
+                    Ok(value) => value.to_str().to_string().parse::<f64>().unwrap_or(0.0),
+                    Err(_) => 0.0,
+                };
+
+                if let Some(done) = pending.borrow_mut().take() {
+                    done(ratio);
+                }
+            },
+        );
+    }
+
     /// Scrolls the page to a position in CSS pixels.
     pub fn scroll_to(&self, x: f64, y: f64) {
         self.inner.evaluate_javascript(

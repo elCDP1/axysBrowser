@@ -41,7 +41,10 @@ pub struct SmokeContext {
     pub tabs: Rc<RefCell<Vec<Tab>>>,
     pub new_tab: NewTabCallback,
     pub close_tab: Rc<dyn Fn(usize)>,
+    pub select_tab: Rc<dyn Fn(usize)>,
     pub navigate_tab: Rc<dyn Fn(usize, String)>,
+    pub set_memory_limit_mb: Rc<dyn Fn(Option<usize>)>,
+    pub governor_tick: Rc<dyn Fn(Option<u64>)>,
     pub close_window: Rc<dyn Fn()>,
     pub app: gtk::Application,
 }
@@ -83,6 +86,22 @@ fn view_of(tabs: &Rc<RefCell<Vec<Tab>>>, id: usize) -> Option<View> {
 
 fn freed_count(weaks: &[WeakView]) -> usize {
     weaks.iter().filter(|weak| weak.upgrade().is_none()).count()
+}
+
+/// Starts a local TCP listener that accepts one connection and never writes a
+/// response, so a tab navigating to its URL stays loading until closed.
+fn hanging_page_url() -> Option<String> {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").ok()?;
+    let port = listener.local_addr().ok()?.port();
+
+    std::thread::spawn(move || {
+        if let Ok((stream, _)) = listener.accept() {
+            std::thread::sleep(Duration::from_secs(45));
+            drop(stream);
+        }
+    });
+
+    Some(format!("http://127.0.0.1:{port}/hang"))
 }
 
 async fn run(ctx: SmokeContext, url: String) {
@@ -143,6 +162,185 @@ async fn run(ctx: SmokeContext, url: String) {
              web_peak={peak_web} web_after={after_web}",
             ids.len()
         );
+    }
+
+    // Memory governor: simulated pressure must suspend an eligible background
+    // tab, leave the active tab alone, hold off during cooldown and do
+    // nothing when the setting is Off.
+    {
+        let gov_ids: Vec<usize> = (0..3).map(|_| (ctx.new_tab)(Some(&url))).collect();
+
+        wait_until(LOAD_TIMEOUT, || {
+            loaded_count(&ctx.tabs, &gov_ids) == gov_ids.len()
+        })
+        .await;
+
+        if gov_ids.len() == 3 {
+            // Keep the pre-existing tab active so all three governor test
+            // tabs are background tabs; selecting the last new tab would
+            // leave the older first tab as the least-recently-active
+            // eligible tab and that is the one a correct governor suspends.
+            let (oldest, middle, active) = (gov_ids[0], gov_ids[1], first_tab);
+
+            let suspended = |id: usize| {
+                ctx.tabs
+                    .borrow()
+                    .iter()
+                    .find(|tab| tab.id == id)
+                    .is_some_and(|tab| tab.is_suspended)
+            };
+
+            (ctx.select_tab)(active);
+            (ctx.governor_tick)(Some(0)); // invalid measurement: no action
+            (ctx.set_memory_limit_mb)(Some(512));
+
+            // A global browser dialog must block every automatic suspension;
+            // once it closes the same pressure sample suspends the oldest.
+            let dialog_guard = crate::browser::dialogs::DialogGuard::new();
+            (ctx.governor_tick)(Some(512 * 1024 * 2));
+            let dialog_hold = !suspended(oldest) && !suspended(middle);
+            drop(dialog_guard);
+
+            (ctx.governor_tick)(Some(512 * 1024 * 2));
+            wait_until(Duration::from_secs(5), || suspended(oldest)).await;
+
+            let oldest_suspended = suspended(oldest);
+            let dialog_recovered = oldest_suspended;
+            let active_untouched = !suspended(active);
+
+            // Immediate second tick: cooldown holds off, so the middle tab
+            // stays alive (no suspension loop).
+            (ctx.governor_tick)(Some(512 * 1024 * 2));
+            let cooldown_hold = !suspended(middle);
+
+            // Setting Off disables memory-pressure suspension entirely.
+            (ctx.set_memory_limit_mb)(None);
+            (ctx.governor_tick)(Some(512 * 1024 * 2));
+            let disabled_hold = !suspended(middle);
+
+            // Per-tab pending dialog: the tab with an outstanding prompt is
+            // skipped while others remain eligible, and becomes eligible again
+            // as soon as the prompt closes.
+            (ctx.set_memory_limit_mb)(Some(512));
+            if let Some(tab) = ctx
+                .tabs
+                .borrow_mut()
+                .iter_mut()
+                .find(|tab| tab.id == middle)
+            {
+                tab.pending_dialog = 1;
+            }
+            (ctx.governor_tick)(Some(512 * 1024 * 2));
+            let per_tab_dialog_hold = !suspended(middle);
+            if let Some(tab) = ctx
+                .tabs
+                .borrow_mut()
+                .iter_mut()
+                .find(|tab| tab.id == middle)
+            {
+                tab.pending_dialog = 0;
+            }
+            // A new budget resets the episode so the closed dialog is the only
+            // change since the blocked sample.
+            (ctx.set_memory_limit_mb)(Some(1024));
+            (ctx.governor_tick)(Some(2048 * 1024));
+            wait_until(Duration::from_secs(5), || suspended(middle)).await;
+            let per_tab_dialog_recovered = suspended(middle);
+            let middle_loading_after = ctx
+                .tabs
+                .borrow()
+                .iter()
+                .find(|tab| tab.id == middle)
+                .and_then(|tab| tab.web_view.as_ref())
+                .is_some_and(|view| view.is_loading());
+            let middle_pending_after = ctx
+                .tabs
+                .borrow()
+                .iter()
+                .find(|tab| tab.id == middle)
+                .is_some_and(|tab| tab.pending_dialog > 0);
+
+            // Loading/navigating tabs are never suspended by memory pressure.
+            // The local listener accepts the connection and never answers, so
+            // the page is deterministically still loading when the governor
+            // samples memory. Servo exposes no audio-state query
+            // (`is_playing_audio` is always false), so audio protection cannot
+            // be exercised at runtime on this backend; the shared policy tests
+            // cover that branch.
+            let loading_url = hanging_page_url();
+            let mut loading_tab = None;
+            let mut loading_hold = false;
+            if let Some(url) = loading_url {
+                let id = (ctx.new_tab)(Some(&url));
+                (ctx.select_tab)(active);
+                let loading = wait_until(Duration::from_secs(5), || {
+                    ctx.tabs
+                        .borrow()
+                        .iter()
+                        .find(|tab| tab.id == id)
+                        .is_some_and(|tab| {
+                            !tab.is_suspended
+                                && tab.web_view.as_ref().is_some_and(|view| view.is_loading())
+                        })
+                })
+                .await;
+                if loading {
+                    // A different budget resets the governor episode cleanly.
+                    (ctx.set_memory_limit_mb)(Some(2048));
+                    (ctx.governor_tick)(Some(4096 * 1024));
+                    loading_hold = !suspended(id);
+                }
+                loading_tab = Some(id);
+            } else {
+                eprintln!("MEM_SMOKE_ERROR loading_test_listener_failed");
+            }
+
+            eprintln!(
+                "MEM_SMOKE_GOVERNOR oldest_suspended={} active_untouched={} \
+                 cooldown_hold={} disabled_hold={} dialog_hold={} dialog_recovered={} \
+                 per_tab_dialog_hold={} per_tab_dialog_recovered={} loading_hold={} \
+                 middle_loading_after={} middle_pending_after={}",
+                usize::from(oldest_suspended),
+                usize::from(active_untouched),
+                usize::from(cooldown_hold),
+                usize::from(disabled_hold),
+                usize::from(dialog_hold),
+                usize::from(dialog_recovered),
+                usize::from(per_tab_dialog_hold),
+                usize::from(per_tab_dialog_recovered),
+                usize::from(loading_hold),
+                usize::from(middle_loading_after),
+                usize::from(middle_pending_after)
+            );
+
+            if !(dialog_hold
+                && dialog_recovered
+                && per_tab_dialog_hold
+                && per_tab_dialog_recovered
+                && loading_hold)
+            {
+                eprintln!(
+                    "MEM_SMOKE_ERROR governor_protection dialog_hold={} dialog_recovered={} \
+                     per_tab_dialog_hold={} per_tab_dialog_recovered={} loading_hold={}",
+                    usize::from(dialog_hold),
+                    usize::from(dialog_recovered),
+                    usize::from(per_tab_dialog_hold),
+                    usize::from(per_tab_dialog_recovered),
+                    usize::from(loading_hold)
+                );
+            }
+
+            if let Some(id) = loading_tab {
+                (ctx.close_tab)(id);
+            }
+            (ctx.set_memory_limit_mb)(None);
+        }
+
+        for id in &gov_ids {
+            (ctx.close_tab)(*id);
+        }
+
+        glib::timeout_future(SETTLE).await;
     }
 
     // Last tab: load a page in the only remaining tab, close it and check

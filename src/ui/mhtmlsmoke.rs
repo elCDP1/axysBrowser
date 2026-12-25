@@ -74,9 +74,17 @@ async fn run(ctx: SmokeContext, path: String) {
     let sink = outcome.clone();
     let file = gio::File::for_path(&path);
 
-    let _ = view.save_mhtml(&file, move |result| {
+    // A backend without an MHTML serializer rejects the call immediately
+    // instead of invoking the callback; report that plainly instead of
+    // waiting for the save timeout.
+    if let Err(error) = view.save_mhtml(&file, move |result| {
         *sink.borrow_mut() = Some(result.map_err(|error| error.to_string()));
-    });
+    }) {
+        eprintln!("MHTML_SMOKE_UNSUPPORTED {error}");
+        eprintln!("MHTML_SMOKE_DONE");
+        ctx.app.quit();
+        return;
+    }
 
     wait_until(SAVE_TIMEOUT, || outcome.borrow().is_some()).await;
 

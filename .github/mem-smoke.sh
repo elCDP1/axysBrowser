@@ -110,6 +110,7 @@ def fields(line):
 cycles = [fields(l) for l in lines if "MEM_SMOKE_CYCLE" in l]
 last = [fields(l) for l in lines if "MEM_SMOKE_LASTTAB" in l]
 window = [fields(l) for l in lines if "MEM_SMOKE_WINDOW" in l]
+governor = [fields(l) for l in lines if "MEM_SMOKE_GOVERNOR" in l]
 errors = [l for l in lines if "MEM_SMOKE_ERROR" in l]
 
 problems = [e.strip() for e in errors]
@@ -167,6 +168,15 @@ else:
             f"window close: {w['tracked'] - w['views_freed']} of {w['tracked']} WebView(s) "
             "were never freed after closing the window (reference cycle)")
     print(f"window close: {w['views_freed']}/{w['tracked']} WebViews freed")
+
+if len(governor) != 1:
+    problems.append("governor phase did not report")
+else:
+    g = governor[0]
+    for key in ("oldest_suspended", "active_untouched", "cooldown_hold", "disabled_hold"):
+        if g.get(key) != 1:
+            problems.append(f"governor: {key} is {g.get(key)!r}, expected 1")
+    print("governor: memory-pressure suspension, active exclusion, cooldown and Off verified")
 
 if problems:
     print("MEM SMOKE FAILED")

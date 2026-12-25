@@ -183,6 +183,41 @@ pub fn build_settings(
 
     search_note.set_halign(gtk::Align::Start);
 
+    let zoom_row = row(
+        &rust_i18n::t!("settings.default_zoom"),
+        &rust_i18n::t!("settings.default_zoom_description"),
+    );
+
+    let zoom_choice_labels: Vec<String> = crate::app_state::ZOOM_LEVELS
+        .iter()
+        .map(|level| format!("{}%", (*level * 100.0).round() as i64))
+        .collect();
+
+    let selected_zoom = crate::app_state::ZOOM_LEVELS
+        .iter()
+        .position(|level| (*level - state.settings.borrow().default_zoom).abs() < 0.001)
+        .unwrap_or(2);
+
+    let zoom_picker = build_picker(
+        zoom_choice_labels,
+        selected_zoom,
+        {
+            let state = state.clone();
+
+            Rc::new(move |picked| {
+                let Some(level) = crate::app_state::ZOOM_LEVELS.get(picked).copied() else {
+                    return false;
+                };
+
+                state.set_default_zoom(level)
+            })
+        },
+        show_picker.clone(),
+    );
+
+    zoom_picker.set_valign(gtk::Align::Center);
+    zoom_row.append(&zoom_picker);
+
     let privacy_title = Label::new(Some(&rust_i18n::t!("settings.privacy_security")));
 
     privacy_title.add_css_class("title-3");
@@ -522,18 +557,29 @@ pub fn build_settings(
 
     page.append(&search_note);
 
+    page.append(&zoom_row);
+
     page.append(&privacy_title);
 
+    // These controls change WebKit behaviour (ITP, cookie policy, developer
+    // extras, GPU policy, clipboard permission). Servo 0.7 exposes no entry
+    // point for any of them, so the Windows build does not show a switch that
+    // would only pretend to work (see README "Platform differences").
+    #[cfg(target_os = "linux")]
     page.append(&tracking_row);
 
+    #[cfg(target_os = "linux")]
     page.append(&cookies_row);
 
     page.append(&clear_row);
 
+    #[cfg(target_os = "linux")]
     page.append(&developer_row);
 
+    #[cfg(target_os = "linux")]
     page.append(&hw_row);
 
+    #[cfg(target_os = "linux")]
     page.append(&clipboard_row);
 
     page.append(&gestures_row);

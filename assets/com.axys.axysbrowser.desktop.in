@@ -1,0 +1,14 @@
+[Desktop Entry]
+Version=1.0
+Type=Application
+Name=axysBrowser
+GenericName=Web Browser
+Comment=Lightweight privacy-focused web browser
+Exec=@EXEC@ %U
+TryExec=@EXEC@
+Icon=axysbrowser
+Terminal=false
+Categories=Network;WebBrowser;
+MimeType=x-scheme-handler/http;x-scheme-handler/https;text/html;application/xhtml+xml;
+StartupNotify=true
+StartupWMClass=axysbrowser
