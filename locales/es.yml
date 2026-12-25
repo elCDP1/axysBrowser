@@ -159,6 +159,7 @@ about:
   tooltip: "Acerca de axysBrowser"
   sandbox_on: "Sandbox del contenido web: activo"
   sandbox_off: "Sandbox del contenido web: DESACTIVADO. Las webs se ejecutan sin aislamiento del sistema (WSL, o este sistema no lo permite). Consulta «Linux sandbox» en el README."
+  sandbox_unavailable: "Sandbox del contenido web: no disponible en este motor."
 
 privacy:
   title: "Modo privado"

@@ -1,14 +1,22 @@
 use gtk::prelude::*;
 use gtk::{Box, Label, Orientation};
 
+use crate::browser::engine::{BrowserEngine, SandboxStatus};
 use crate::ui::logo::build_mark;
 
-/// WebKit turns its web-content sandbox off whenever this variable exists,
-/// whatever its value. The browser sets it at startup when the sandbox
-/// cannot work (WSL, restricted user namespaces), so the About page reads
-/// the same source of truth WebKit does.
-fn sandbox_disabled(disable_var: Option<&std::ffi::OsStr>) -> bool {
-    disable_var.is_some()
+fn sandbox_label(status: SandboxStatus) -> String {
+    match status {
+        SandboxStatus::Active => rust_i18n::t!("about.sandbox_on").to_string(),
+        SandboxStatus::Disabled => rust_i18n::t!("about.sandbox_off").to_string(),
+        SandboxStatus::NotApplicable => rust_i18n::t!("about.sandbox_unavailable").to_string(),
+    }
+}
+
+fn sandbox_css_class(status: SandboxStatus) -> &'static str {
+    match status {
+        SandboxStatus::Disabled => "error",
+        SandboxStatus::Active | SandboxStatus::NotApplicable => "dim-label",
+    }
 }
 
 pub fn build_about() -> Box {
@@ -47,19 +55,14 @@ pub fn build_about() -> Box {
 
     license.add_css_class("dim-label");
 
-    let sandbox_off =
-        sandbox_disabled(std::env::var_os("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").as_deref());
+    let sandbox_status = BrowserEngine::sandbox_status();
 
-    let sandbox = Label::new(Some(&if sandbox_off {
-        rust_i18n::t!("about.sandbox_off").to_string()
-    } else {
-        rust_i18n::t!("about.sandbox_on").to_string()
-    }));
+    let sandbox = Label::new(Some(&sandbox_label(sandbox_status)));
 
     sandbox.set_wrap(true);
     sandbox.set_max_width_chars(60);
     sandbox.set_justify(gtk::Justification::Center);
-    sandbox.add_css_class(if sandbox_off { "error" } else { "dim-label" });
+    sandbox.add_css_class(sandbox_css_class(sandbox_status));
 
     let notice = Label::new(Some(&rust_i18n::t!("about.notice")));
 
@@ -84,18 +87,28 @@ pub fn build_about() -> Box {
 
 #[cfg(test)]
 mod tests {
-    use std::ffi::OsStr;
+    use crate::browser::engine::SandboxStatus;
 
-    use super::sandbox_disabled;
+    use super::{sandbox_css_class, sandbox_label};
 
     #[test]
-    fn sandbox_is_reported_disabled_whenever_the_variable_exists() {
-        assert!(!sandbox_disabled(None));
-        assert!(sandbox_disabled(Some(OsStr::new("1"))));
-        assert!(
-            sandbox_disabled(Some(OsStr::new("0"))),
-            "WebKit ignores the value"
-        );
-        assert!(sandbox_disabled(Some(OsStr::new(""))));
+    fn each_sandbox_status_has_its_own_label() {
+        let active = sandbox_label(SandboxStatus::Active);
+        let disabled = sandbox_label(SandboxStatus::Disabled);
+        let unavailable = sandbox_label(SandboxStatus::NotApplicable);
+
+        assert!(!active.is_empty());
+        assert!(!disabled.is_empty());
+        assert!(!unavailable.is_empty());
+        assert_ne!(active, disabled);
+        assert_ne!(active, unavailable);
+        assert_ne!(disabled, unavailable);
+    }
+
+    #[test]
+    fn only_a_disabled_sandbox_uses_the_error_style() {
+        assert_eq!(sandbox_css_class(SandboxStatus::Active), "dim-label");
+        assert_eq!(sandbox_css_class(SandboxStatus::Disabled), "error");
+        assert_eq!(sandbox_css_class(SandboxStatus::NotApplicable), "dim-label");
     }
 }
