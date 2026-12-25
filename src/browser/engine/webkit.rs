@@ -21,7 +21,7 @@ use webkit6::{
     WebProcessTerminationReason, WebView, prelude::*,
 };
 
-use crate::browser::engine::types::{AuthPrompt, ViewConfig};
+use crate::browser::engine::types::{AuthPrompt, SandboxStatus, ViewConfig};
 use crate::browser::permissions::{
     PermissionKind, PermissionManager, clipboard_read_without_prompt,
 };
@@ -37,6 +37,17 @@ pub use session::Session;
 pub use view::{View, WeakView};
 
 pub struct BrowserEngine;
+
+/// WebKit turns its web-content sandbox off whenever this variable exists,
+/// whatever its value. The browser sets it at startup when the sandbox cannot
+/// work (WSL, restricted user namespaces), so this mirrors WebKit's own rule.
+fn sandbox_status_from_env(disable_var: Option<&std::ffi::OsStr>) -> SandboxStatus {
+    if disable_var.is_some() {
+        SandboxStatus::Disabled
+    } else {
+        SandboxStatus::Active
+    }
+}
 
 /// Whether a `Content-Disposition` header value asks for a download. Only
 /// the disposition type counts (`attachment`, any case, optionally followed
@@ -1054,6 +1065,13 @@ mod memory_policy_tests {
 }
 
 impl BrowserEngine {
+    /// The sandbox state WebKit actually uses for new web content.
+    pub fn sandbox_status() -> SandboxStatus {
+        sandbox_status_from_env(
+            std::env::var_os("WEBKIT_DISABLE_SANDBOX_THIS_IS_DANGEROUS").as_deref(),
+        )
+    }
+
     /// Persistent session: explicit data/cache dirs so IndexedDB,
     /// ServiceWorkers and CacheStorage (which Discord relies on) survive and
     /// don't live in a temp/ram-backed store that blows the memory limit.
@@ -2201,7 +2219,7 @@ impl BrowserEngine {
 
 #[cfg(test)]
 mod tests {
-    use super::is_attachment_disposition;
+    use super::{is_attachment_disposition, sandbox_status_from_env};
 
     #[test]
     fn only_the_attachment_disposition_forces_a_download() {
@@ -2382,6 +2400,27 @@ mod tests {
         }
 
         assert_eq!(budget.get(), VIEW_LOG_LIMIT);
+    }
+
+    #[test]
+    fn sandbox_status_matches_webkit_presence_rule() {
+        use crate::browser::engine::types::SandboxStatus;
+        use std::ffi::OsStr;
+
+        assert_eq!(sandbox_status_from_env(None), SandboxStatus::Active);
+        assert_eq!(
+            sandbox_status_from_env(Some(OsStr::new("1"))),
+            SandboxStatus::Disabled
+        );
+        assert_eq!(
+            sandbox_status_from_env(Some(OsStr::new("0"))),
+            SandboxStatus::Disabled,
+            "WebKit ignores the value"
+        );
+        assert_eq!(
+            sandbox_status_from_env(Some(OsStr::new(""))),
+            SandboxStatus::Disabled
+        );
     }
 
     #[test]

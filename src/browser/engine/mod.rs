@@ -22,7 +22,8 @@ compile_error!(
 );
 
 pub use types::{
-    AuthPrompt, Credentials, FindOutcome, FindRequest, LoadState, MenuItem, ViewConfig,
+    AuthPrompt, Credentials, FindOutcome, FindRequest, LoadState, MenuItem, SandboxStatus,
+    ViewConfig,
 };
 
 #[cfg(target_os = "linux")]

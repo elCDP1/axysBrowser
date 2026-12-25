@@ -18,6 +18,20 @@ pub struct ViewConfig {
     pub hardware_acceleration: bool,
 }
 
+/// Whether the backend isolates web content in a sandbox.
+///
+/// Engine-neutral: each backend reports the real state it uses. A backend
+/// without a sandbox reports `NotApplicable` instead of claiming isolation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SandboxStatus {
+    /// Web content runs sandboxed.
+    Active,
+    /// The backend's sandbox is switched off.
+    Disabled,
+    /// The backend has no web-content sandbox to report.
+    NotApplicable,
+}
+
 /// Where a load is. The four stages WebKit reports and the seam keeps, because
 /// the window's history, title fallback and toolbar all key off them.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
