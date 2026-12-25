@@ -53,17 +53,16 @@ Write-Output "Verified SHA-256 $actualSha and signature by $($signature.SignerCe
 
 New-Item -ItemType Directory -Force -Path $InstallDir | Out-Null
 $log = Join-Path $env:TEMP "innosetup-$version-install.log"
-$args = @(
-    '/VERYSILENT',
-    '/SUPPRESSMSGBOXES',
-    '/NORESTART',
-    '/CURRENTUSER',
-    "/DIR=$InstallDir",
-    "/LOG=$log"
-)
-$proc = Start-Process -FilePath $download -ArgumentList $args -PassThru -Wait
+# Start-Process joins an argument array with spaces without quoting entries,
+# so the install directory (which contains a space) needs explicit quotes.
+$installerArgs = "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CURRENTUSER /DIR=`"$InstallDir`" /LOG=`"$log`""
+$proc = Start-Process -FilePath $download -ArgumentList $installerArgs -PassThru -Wait
 if ($proc.ExitCode -ne 0) {
     throw "Inno Setup installer exited with code $($proc.ExitCode); see $log"
+}
+$deadline = (Get-Date).AddSeconds(30)
+while (-not (Test-Path $iscc) -and (Get-Date) -lt $deadline) {
+    Start-Sleep -Milliseconds 500
 }
 if (-not (Test-Path $iscc)) {
     throw "Inno Setup did not install ISCC.exe at $iscc"
