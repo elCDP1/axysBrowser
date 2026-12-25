@@ -124,6 +124,11 @@ for line in lines:
     phases[phase] = fields
 
 expected_phases = [
+    "initial",
+    "reset",
+    "zoom_in",
+    "zoom_out",
+    "reset_default",
     "loaded",
     "suspended",
     "reactivated",
@@ -159,6 +164,38 @@ def number(phase, key):
         return None
 
 
+def as_float(phase, key):
+    try:
+        return float(phase.get(key, "0"))
+    except ValueError:
+        problems.append(f"{phase.get('phase', '?')}: invalid {key}")
+        return 0.0
+
+
+initial = phases["initial"]
+initial_zoom = as_float(initial, "zoom")
+initial_dpr = as_float(initial, "dpr")
+if abs(initial_zoom - 1.0) > 0.01:
+    problems.append(f"initial: a fresh tab did not start at 100% zoom ({initial_zoom})")
+if initial_dpr <= 0.0:
+    problems.append(f"initial: devicePixelRatio was not readable ({initial_dpr})")
+
+reset = phases["reset"]
+reset_zoom = as_float(reset, "zoom")
+reset_dpr = as_float(reset, "dpr")
+if abs(reset_zoom - 1.1) > 0.02:
+    problems.append(f"reset: did not restore the configured 110% default zoom ({reset_zoom})")
+if initial_dpr > 0.0 and abs(reset_dpr / initial_dpr - 1.1) > 0.06:
+    problems.append(
+        f"reset: content was not really scaled to 110% (devicePixelRatio {initial_dpr} -> {reset_dpr})"
+    )
+
+for phase_name, expected in (("zoom_in", 1.2), ("zoom_out", 1.1), ("reset_default", 1.0)):
+    value = as_float(phases[phase_name], "zoom")
+    if abs(value - expected) > 0.02:
+        problems.append(f"{phase_name}: zoom is {value}, expected {expected}")
+
+
 loaded = phases["loaded"]
 require("loaded", "url", c_url, loaded.get("url"))
 require("loaded", "view_url", c_url, loaded.get("view_url"))
@@ -182,6 +219,15 @@ except ValueError:
 
 if abs(zoom - 1.0) < 0.01:
     problems.append(f"loaded: zoom was not changed before suspension ({zoom})")
+
+loaded_dpr = as_float(loaded, "dpr")
+if initial_dpr > 0.0:
+    if loaded_dpr <= 0.0:
+        problems.append("loaded: devicePixelRatio was not readable")
+    elif abs(loaded_dpr / initial_dpr - zoom) > 0.06:
+        problems.append(
+            f"loaded: content was not really scaled to {zoom} (devicePixelRatio {initial_dpr} -> {loaded_dpr})"
+        )
 
 try:
     loaded_scroll = float(loaded.get("scroll", "0"))

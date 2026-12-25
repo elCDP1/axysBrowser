@@ -41,6 +41,28 @@ type RelatedTabCallback = Rc<dyn Fn(&View, Option<String>) -> Option<View>>;
 type OpenPopup = Rc<dyn Fn(&View, Option<String>) -> Option<View>>;
 
 type OpenTab = Rc<dyn Fn(Option<&str>, Option<View>, bool) -> (usize, View)>;
+/// Eligibility check shared by the governor and user-requested suspensions
+/// ("Free memory now" and the per-tab suspend button on `axys://resources`).
+/// It applies the same protections so no route drops a view behind an open
+/// dialog, while loading/navigating or while playing audio.
+fn tab_suspend_eligible(tab: &Tab, active_id: usize, dialog_open: bool) -> bool {
+    let playing = tab
+        .web_view
+        .as_ref()
+        .is_some_and(|view| view.is_playing_audio());
+    let loading = tab.web_view.as_ref().is_some_and(|view| view.is_loading());
+    let dialog_blocked =
+        crate::browser::tabs::dialog_blocks_suspension(tab.pending_dialog > 0, dialog_open);
+
+    crate::browser::tabs::memory_suspend_eligible(
+        tab.id == active_id,
+        tab.is_suspended,
+        tab.web_view.is_some(),
+        playing,
+        loading,
+        dialog_blocked,
+    )
+}
 
 #[cfg(target_os = "windows")]
 type PageHit = (View, f64, f64);
@@ -132,12 +154,18 @@ const MIN_ZOOM_LEVEL: f64 = 0.25;
 const MAX_ZOOM_LEVEL: f64 = 5.0;
 
 /// The one zoom step used by the menu, keyboard shortcuts and Ctrl+wheel.
-/// A zero delta means "reset" (Ctrl+0), matching Chromium.
 fn adjusted_zoom_level(current: f64, delta: f64) -> f64 {
+    (current + delta).clamp(MIN_ZOOM_LEVEL, MAX_ZOOM_LEVEL)
+}
+
+/// The zoom level an action produces. A zero delta is Reset (Ctrl+0 and the
+/// menu's Reset button): it restores the configured default zoom, never a
+/// hard-coded 100%.
+fn zoom_for_action(current: f64, delta: f64, default_zoom: f64) -> f64 {
     if delta == 0.0 {
-        1.0
+        default_zoom
     } else {
-        (current + delta).clamp(MIN_ZOOM_LEVEL, MAX_ZOOM_LEVEL)
+        adjusted_zoom_level(current, delta)
     }
 }
 
@@ -149,6 +177,14 @@ fn adjusted_zoom_level(current: f64, delta: f64) -> f64 {
 /// view that holds a real document qualifies.
 fn page_action_target(is_mapped: bool, uri: Option<&str>) -> bool {
     is_mapped && uri.is_some_and(is_web_uri)
+}
+
+/// Whether Ctrl+wheel may zoom a view: only the active tab showing real web
+/// content qualifies. A background tab keeps its view mapped or unmapped, and
+/// an internal `axys://` tab still owns a hidden web view, so neither may be
+/// zoomed by a wheel event.
+fn zoom_wheel_target(is_active: bool, is_mapped: bool, uri: Option<&str>) -> bool {
+    is_active && page_action_target(is_mapped, uri)
 }
 
 /// Whether Back should delegate to WebKit's history.
@@ -508,12 +544,6 @@ fn build_browser_window(
 
     let current_web_view = Rc::new(RefCell::new(None::<View>));
 
-    // Last web (non-internal) view that committed a load anywhere in this
-    // window, held weakly so a closed tab's WebView can still be freed.
-    // The page-scoped tools fall back to it when the active tab is showing
-    // an internal page (e.g. the Tools page itself).
-    let last_web_view: Rc<RefCell<Option<WeakView>>> = Rc::new(RefCell::new(None));
-
     // Filled once the window root has its gesture tracker. The context-menu
     // popup needs the same tracker to notice a right-drag while it has the
     // pointer.
@@ -655,6 +685,10 @@ fn build_browser_window(
                 toolbar.set_navigation_state(back, forward);
 
                 toolbar.refresh_bookmark();
+
+                // The hamburger menu's zoom readout follows the tab now
+                // shown, not the tab that was active before the switch.
+                toolbar.refresh_zoom();
             }
 
             if let Some(tabbar) = tabbar_slot.borrow().as_ref() {
@@ -790,30 +824,24 @@ fn build_browser_window(
         })
     };
 
-    // Page-scoped tools (view source, zoom) work on the active tab when it
-    // holds a real page, and otherwise on the last web page that loaded in
-    // this window. The inspector is WebKit's own right-click entry.
+    // Page-scoped tools (view source, zoom) only act on the visible tab's
+    // real web page. Native `axys://` pages and background tabs are never
+    // targets, so a shortcut cannot zoom or inspect a hidden page.
     let target_view: Rc<dyn Fn() -> Option<View>> = {
         let current_web_view = current_web_view.clone();
-        let last_web_view = last_web_view.clone();
 
         Rc::new(move || {
-            if let Some(view) = current_web_view.borrow().as_ref()
-                && view.uri().map(|uri| is_web_uri(&uri)).unwrap_or(false)
-            {
-                return Some(view.clone());
-            }
-
-            last_web_view
+            current_web_view
                 .borrow()
                 .as_ref()
-                .and_then(|weak| weak.upgrade())
+                .filter(|view| view.is_mapped() && view.uri().is_some_and(|uri| is_web_uri(&uri)))
+                .cloned()
         })
     };
 
-    // Strictly the visible tab. Print and Save must never fall back to
-    // `last_web_view`: on an internal page that would print or save a hidden
-    // page from another tab.
+    // Strictly the visible tab. Print and Save must never fall back to a
+    // hidden page: on an internal page that would print or save a page from
+    // another tab.
     let current_page_view: Rc<dyn Fn() -> Option<View>> = {
         let current_web_view = current_web_view.clone();
 
@@ -902,12 +930,9 @@ fn build_browser_window(
             };
 
             let name = match action {
-                ToolAction::ZoomIn => "win.zoom-in",
-                ToolAction::ZoomOut => "win.zoom-out",
-                ToolAction::ZoomReset => "win.zoom-reset",
-                ToolAction::OpenBookmarks => "win.bookmarks",
-                ToolAction::OpenResources => "win.resources",
-                ToolAction::OpenDownloadsFolder => "win.open-downloads-folder",
+                ToolAction::Bookmarks => "win.bookmarks",
+                ToolAction::Resources => "win.resources",
+                ToolAction::DownloadsFolder => "win.open-downloads-folder",
             };
 
             let _ = gtk::prelude::WidgetExt::activate_action(&window, name, None);
@@ -981,6 +1006,8 @@ fn build_browser_window(
                     tab.uri = target.clone();
 
                     tab.title = router::page_title(&target);
+
+                    tab.restore_scroll = None;
 
                     tab.return_to_internal = false;
 
@@ -1066,7 +1093,7 @@ fn build_browser_window(
                 return;
             }
 
-            let (content, web_view, can_go_back, can_go_forward, restored_history) = {
+            let (content, web_view, can_go_back, can_go_forward, restored_history, zoom) = {
                 let mut tabs_ref = tabs.borrow_mut();
 
                 let Some(tab) = tabs_ref.iter_mut().find(|tab| tab.id == id) else {
@@ -1083,6 +1110,8 @@ fn build_browser_window(
 
                 tab.committed = false;
 
+                tab.restore_scroll = None;
+
                 tab.return_to_internal = from_internal && is_web_uri(&target);
 
                 tab.content.set_visible_child_name("web");
@@ -1093,6 +1122,7 @@ fn build_browser_window(
                     tab.can_go_back(),
                     tab.can_go_forward(),
                     tab.restored_history,
+                    tab.zoom_level,
                 )
             };
 
@@ -1127,6 +1157,10 @@ fn build_browser_window(
             }
 
             BrowserEngine::load(&web_view, &target);
+
+            // Re-apply the tab's own zoom after handing over the new page: a
+            // tab keeps its zoom across navigations, independent of others.
+            web_view.set_zoom_level(zoom);
 
             begin_web_load(&tabs, id, &web_view, &target);
         })
@@ -1217,6 +1251,8 @@ fn build_browser_window(
                 tab.uri = target.clone();
 
                 tab.return_to_internal = false;
+
+                tab.restore_scroll = None;
 
                 // Any watchdog still armed for the load we are leaving must
                 // not replace the hidden page after navigating through the
@@ -1350,6 +1386,8 @@ fn build_browser_window(
                 tab.uri = target.clone();
 
                 tab.committed = false;
+
+                tab.restore_scroll = None;
 
                 tab.return_to_internal = !on_web_page && is_web_uri(&target);
 
@@ -1505,18 +1543,18 @@ fn build_browser_window(
         let tabs = tabs.clone();
         let active_id = active_id.clone();
         let current_web_view = current_web_view.clone();
-        let last_web_view = last_web_view.clone();
         let toolbar_slot = Rc::downgrade(&toolbar_slot);
         let tabbar_slot = Rc::downgrade(&tabbar_slot);
         let window_history = window_history.clone();
 
         Rc::new(move |id: usize, prebuilt: Option<View>| -> View {
-            let (developer_tools, hardware_acceleration) = {
+            let (developer_tools, hardware_acceleration, default_zoom) = {
                 let settings = state.settings.borrow();
 
                 (
                     settings.developer_tools && !private_mode,
                     settings.hardware_acceleration,
+                    settings.default_zoom,
                 )
             };
 
@@ -1532,6 +1570,10 @@ fn build_browser_window(
                 }),
             };
 
+            // New web pages start at the configured default zoom (100% by
+            // default). Reactivation overrides this with the tab's saved zoom.
+            web_view.set_zoom_level(default_zoom);
+
             web_view.set_hexpand(true);
             web_view.set_vexpand(true);
             web_view.set_halign(gtk::Align::Fill);
@@ -1546,16 +1588,31 @@ fn build_browser_window(
             {
                 let weak = web_view.downgrade();
                 let accumulated = Cell::new(0.0_f64);
+                let wheel_tabs = tabs.clone();
+                let wheel_toolbar = toolbar_slot.clone();
+                let wheel_active_id = active_id.clone();
                 let zoom_wheel =
                     gtk::EventControllerScroll::new(gtk::EventControllerScrollFlags::VERTICAL);
 
                 zoom_wheel.set_propagation_phase(gtk::PropagationPhase::Capture);
 
                 zoom_wheel.connect_scroll(move |controller, _dx, dy| {
+                    let Some(view) = weak.upgrade() else {
+                        return Propagation::Proceed;
+                    };
+
                     if !controller
                         .current_event_state()
                         .contains(gdk::ModifierType::CONTROL_MASK)
                     {
+                        return Propagation::Proceed;
+                    }
+
+                    if !zoom_wheel_target(
+                        wheel_active_id.get() == id,
+                        view.is_mapped(),
+                        view.uri().as_deref(),
+                    ) {
                         return Propagation::Proceed;
                     }
 
@@ -1578,10 +1635,24 @@ fn build_browser_window(
 
                     accumulated.set(0.0);
 
-                    if let Some(view) = weak.upgrade() {
-                        let delta = if total < 0.0 { 0.1 } else { -0.1 };
+                    let delta = if total < 0.0 { 0.1 } else { -0.1 };
+                    let level = adjusted_zoom_level(view.zoom_level(), delta);
 
-                        view.set_zoom_level(adjusted_zoom_level(view.zoom_level(), delta));
+                    view.set_zoom_level(level);
+
+                    // Read the level back from the engine so the stored tab
+                    // zoom matches what is actually applied (Servo stores an
+                    // f32, WebKit may round).
+                    let level = view.zoom_level();
+
+                    if let Some(tab) = wheel_tabs.borrow_mut().iter_mut().find(|tab| tab.id == id) {
+                        tab.zoom_level = level;
+                    }
+
+                    if let Some(slot) = wheel_toolbar.upgrade()
+                        && let Some(toolbar) = slot.borrow().as_ref()
+                    {
+                        toolbar.refresh_zoom();
                     }
 
                     Propagation::Stop
@@ -1593,8 +1664,28 @@ fn build_browser_window(
             #[cfg(target_os = "linux")]
             let permissions = window_permissions.clone();
 
-            let on_authenticate: crate::browser::engine::AuthenticateHandler =
-                Rc::new(crate::ui::auth::prompt);
+            let on_authenticate: crate::browser::engine::AuthenticateHandler = {
+                let tabs = tabs.clone();
+
+                Rc::new(move |view, prompt| {
+                    if let Some(tab) = tabs.borrow_mut().iter_mut().find(|tab| tab.id == id) {
+                        tab.pending_dialog = tab.pending_dialog.saturating_add(1);
+                    }
+
+                    let tabs = tabs.clone();
+
+                    crate::ui::auth::prompt_with_done(
+                        view,
+                        prompt,
+                        Rc::new(move || {
+                            if let Some(tab) = tabs.borrow_mut().iter_mut().find(|tab| tab.id == id)
+                            {
+                                tab.pending_dialog = tab.pending_dialog.saturating_sub(1);
+                            }
+                        }),
+                    );
+                })
+            };
 
             #[cfg(target_os = "linux")]
             let close_page: Rc<dyn Fn()> = {
@@ -1791,15 +1882,8 @@ fn build_browser_window(
 
             {
                 let tabs = tabs.clone();
-                let last_web_view = last_web_view.clone();
-
-                let self_view = web_view.downgrade();
 
                 web_view.on_load(move |state| {
-                    let Some(view) = self_view.upgrade() else {
-                        return;
-                    };
-
                     if state == LoadState::Started
                         && let Ok(mut tabs) = tabs.try_borrow_mut()
                         && let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id)
@@ -1811,16 +1895,11 @@ fn build_browser_window(
                         tab.return_to_internal = false;
                     }
 
-                    if state == LoadState::Committed {
-                        if let Ok(mut tabs) = tabs.try_borrow_mut()
-                            && let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id)
-                        {
-                            tab.committed = true;
-                        }
-
-                        if view.uri().is_some_and(|uri| is_web_uri(&uri)) {
-                            *last_web_view.borrow_mut() = Some(self_view.clone());
-                        }
+                    if state == LoadState::Committed
+                        && let Ok(mut tabs) = tabs.try_borrow_mut()
+                        && let Some(tab) = tabs.iter_mut().find(|tab| tab.id == id)
+                    {
+                        tab.committed = true;
                     }
                 });
             }
@@ -2033,8 +2112,6 @@ fn build_browser_window(
 
             let view = make_view(id, None);
 
-            view.set_zoom_level(zoom);
-
             content.add_named(view.widget(), Some("web"));
 
             if let Some(tab) = tabs.borrow_mut().iter_mut().find(|tab| tab.id == id) {
@@ -2076,6 +2153,7 @@ fn build_browser_window(
                     toolbar.set_loading(false);
                     toolbar.set_navigation_state(can_go_back, can_go_forward);
                     toolbar.refresh_bookmark();
+                    toolbar.refresh_zoom();
                 }
 
                 if let Some(bookmark_bar) = bookmark_bar_slot.borrow().as_ref() {
@@ -2089,6 +2167,12 @@ fn build_browser_window(
 
             if internal_page.is_none() {
                 BrowserEngine::load(&view, &uri);
+
+                // Apply the tab's saved zoom once on the recreated view, after
+                // the load is handed over. An absolute level is set, never a
+                // relative factor, so reactivating cannot compound the zoom.
+                view.set_zoom_level(zoom);
+
                 begin_web_load(&tabs, id, &view, &uri);
             }
         })
@@ -2106,7 +2190,7 @@ fn build_browser_window(
         let reactivate_slot = Rc::downgrade(&reactivate_slot);
 
         Rc::new(move |id: usize| {
-            let (content, view) = {
+            let (content, view, view_serial) = {
                 let mut tabs_ref = tabs.borrow_mut();
 
                 let Some(tab) = tabs_ref.iter_mut().find(|tab| tab.id == id) else {
@@ -2135,7 +2219,7 @@ fn build_browser_window(
                     }
                 }
 
-                (tab.content.clone(), view)
+                (tab.content.clone(), view, tab.view_serial)
             };
 
             if let Some(view) = view {
@@ -2158,6 +2242,12 @@ fn build_browser_window(
 
                     if let Some(tabs) = tabs_weak.upgrade()
                         && let Some(tab) = tabs.borrow_mut().iter_mut().find(|tab| tab.id == id)
+                        && crate::browser::tabs::scroll_capture_applies(
+                            view_serial,
+                            tab.view_serial,
+                            tab.is_suspended,
+                            tab.web_view.is_some(),
+                        )
                     {
                         tab.scroll_x = x;
                         tab.scroll_y = y;
@@ -2185,6 +2275,12 @@ fn build_browser_window(
                             if let Some(tabs) = tabs_weak.upgrade()
                                 && let Some(tab) =
                                     tabs.borrow_mut().iter_mut().find(|tab| tab.id == id)
+                                && crate::browser::tabs::scroll_capture_applies(
+                                    view_serial,
+                                    tab.view_serial,
+                                    tab.is_suspended,
+                                    tab.web_view.is_some(),
+                                )
                             {
                                 tab.scroll_ready = true;
                             }
@@ -2227,7 +2323,7 @@ fn build_browser_window(
 
     *suspend_slot.borrow_mut() = Some(suspend_tab.clone());
 
-    // "Free memory now": suspends every inactive, still live tab.
+    // "Free memory now": suspends every inactive tab that can be suspended.
     let free_memory: Rc<dyn Fn()> = {
         let tabs = Rc::downgrade(&tabs);
         let active_id = active_id.clone();
@@ -2238,12 +2334,17 @@ fn build_browser_window(
                 return;
             };
 
-            let ids: Vec<usize> = tabs
-                .borrow()
-                .iter()
-                .filter(|tab| !tab.is_suspended && tab.id != active_id.get())
-                .map(|tab| tab.id)
-                .collect();
+            let active = active_id.get();
+            let dialog_open = crate::browser::dialogs::any_open();
+            let ids: Vec<usize> = {
+                let tabs_ref = tabs.borrow();
+
+                tabs_ref
+                    .iter()
+                    .filter(|tab| tab_suspend_eligible(tab, active, dialog_open))
+                    .map(|tab| tab.id)
+                    .collect()
+            };
 
             for id in ids {
                 suspend_tab(id);
@@ -2280,7 +2381,6 @@ fn build_browser_window(
         let window_clear = window_clear.clone();
         let tab_rows = tab_rows.clone();
         let on_tool = on_tool.clone();
-        let zoom_level = zoom_level.clone();
         let show_picker = show_picker.clone();
         let page_builders = page_builders.clone();
         #[cfg(target_os = "linux")]
@@ -2288,6 +2388,8 @@ fn build_browser_window(
         let on_private = open_private_toggle.clone();
         let suspend_tab = Rc::downgrade(&suspend_tab);
         let free_memory = Rc::downgrade(&free_memory);
+        let tabs_weak = Rc::downgrade(&tabs);
+        let active_id_weak = Rc::downgrade(&active_id);
 
         Rc::new(
             move |starting_uri: Option<&str>,
@@ -2376,7 +2478,6 @@ fn build_browser_window(
                     let window_history = window_history.clone();
                     let tab_rows = tab_rows.clone();
                     let on_tool = on_tool.clone();
-                    let zoom_level = zoom_level.clone();
                     let show_picker = show_picker.clone();
                     #[cfg(target_os = "linux")]
                     let window_permissions = window_permissions.clone();
@@ -2385,14 +2486,40 @@ fn build_browser_window(
                     let on_private = on_private.clone();
                     let suspend_tab = suspend_tab.clone();
                     let free_memory = free_memory.clone();
+                    let tabs_weak = tabs_weak.clone();
+                    let active_id_weak = active_id_weak.clone();
 
                     Rc::new(move |uri: &str| {
                         let local_suspend_tab: Rc<dyn Fn(usize)> = {
                             let suspend_tab = suspend_tab.clone();
+                            let tabs_weak = tabs_weak.clone();
+                            let active_id_weak = active_id_weak.clone();
 
                             Rc::new(move |id| {
-                                if let Some(suspend_tab) = suspend_tab.upgrade() {
-                                    suspend_tab(id);
+                                let Some(tabs) = tabs_weak.upgrade() else {
+                                    return;
+                                };
+                                let Some(active_id) = active_id_weak.upgrade() else {
+                                    return;
+                                };
+                                let eligible = {
+                                    let tabs_ref = tabs.borrow();
+
+                                    tabs_ref.iter().find(|tab| tab.id == id).is_some_and(|tab| {
+                                        tab_suspend_eligible(
+                                            tab,
+                                            active_id.get(),
+                                            crate::browser::dialogs::any_open(),
+                                        )
+                                    })
+                                };
+
+                                if !eligible {
+                                    return;
+                                }
+
+                                if let Some(suspend) = suspend_tab.upgrade() {
+                                    suspend(id);
                                 }
                             })
                         };
@@ -2423,7 +2550,6 @@ fn build_browser_window(
                                 on_suspend_tab: local_suspend_tab.clone(),
                                 on_free_memory: local_free_memory.clone(),
                                 on_tool: on_tool.clone(),
-                                zoom_level: zoom_level.clone(),
                                 show_picker: show_picker.clone(),
                             },
                             state.clone(),
@@ -2466,6 +2592,10 @@ fn build_browser_window(
                 tab.uri = first_uri.clone();
 
                 tab.title = router::page_title(&first_uri);
+
+                // The tab's own zoom starts at the configured default (100% on a
+                // fresh profile), read back from the engine so it is exact.
+                tab.zoom_level = web_view.zoom_level();
 
                 tab.history = vec![first_uri.clone()];
 
@@ -2643,10 +2773,36 @@ fn build_browser_window(
 
     let adjust_zoom: Rc<dyn Fn(f64)> = {
         let target_view = target_view.clone();
+        let state = state.clone();
+        let tabs = tabs.clone();
+        let active_id = active_id.clone();
+        let toolbar_slot = Rc::downgrade(&toolbar_slot);
 
         Rc::new(move |delta| {
             if let Some(view) = target_view() {
-                view.set_zoom_level(adjusted_zoom_level(view.zoom_level(), delta));
+                let default_zoom = state.settings.borrow().default_zoom;
+                let level = zoom_for_action(view.zoom_level(), delta, default_zoom);
+
+                view.set_zoom_level(level);
+
+                // Store the engine's value, not the requested one: Servo keeps
+                // an f32 and WebKit may round, and the tab must restore exactly
+                // what the page was showing.
+                let level = view.zoom_level();
+
+                if let Some(tab) = tabs
+                    .borrow_mut()
+                    .iter_mut()
+                    .find(|tab| tab.id == active_id.get())
+                {
+                    tab.zoom_level = level;
+                }
+
+                if let Some(slot) = toolbar_slot.upgrade()
+                    && let Some(toolbar) = slot.borrow().as_ref()
+                {
+                    toolbar.refresh_zoom();
+                }
             }
         })
     };
@@ -3152,66 +3308,173 @@ fn build_browser_window(
         *gesture_handle_slot.borrow_mut() = Some(handle);
     }
 
-    // Automatic tab unloading: every 30 s suspend inactive tabs whose idle
-    // time passed `auto_unload_tabs_minutes` (never the active tab, never a
-    // tab playing audio).
+    // Memory governor: one window-owned instance of the shared policy.
+    // It samples the existing platform memory probe (PSS on Linux, private
+    // commit on Windows) only while a budget is configured.
+    let governor_state: Rc<RefCell<crate::browser::governor::MemoryGovernor>> = Rc::new(
+        RefCell::new(crate::browser::governor::MemoryGovernor::default()),
+    );
+    type GovernorTick = Rc<dyn Fn(Option<u64>)>;
+    type GovernorTickSlot = Rc<RefCell<Option<GovernorTick>>>;
+    let governor_tick_slot: GovernorTickSlot = Rc::new(RefCell::new(None));
+    let governor_recheck_pending = Rc::new(Cell::new(false));
+
+    let run_governor: Rc<dyn Fn(Option<u64>)> = {
+        let tabs = Rc::downgrade(&tabs);
+        let state = state.clone();
+        let active_id = active_id.clone();
+        let suspend_slot = Rc::downgrade(&suspend_slot);
+        let governor_state = governor_state.clone();
+        let tick_slot = governor_tick_slot.clone();
+        let recheck_pending = governor_recheck_pending.clone();
+
+        Rc::new(move |forced_kb: Option<u64>| {
+            let Some(tabs_rc) = tabs.upgrade() else {
+                return;
+            };
+
+            let limit = state.settings.borrow().global_memory_limit_mb;
+
+            // Off means no memory scan at all: the main loop stays idle.
+            let measured = if limit.is_none() {
+                0
+            } else {
+                forced_kb.unwrap_or_else(crate::ui::memprobe::tree_memory_kb)
+            };
+
+            let now = std::time::Instant::now();
+            let dialog_open = crate::browser::dialogs::any_open();
+
+            let snapshots: Vec<crate::browser::governor::TabSnapshot> = {
+                let tabs_ref = tabs_rc.borrow();
+
+                tabs_ref
+                    .iter()
+                    .map(|tab| {
+                        let eligible = tab_suspend_eligible(tab, active_id.get(), dialog_open);
+
+                        crate::browser::governor::TabSnapshot {
+                            id: tab.id,
+                            inactive_secs: now.duration_since(tab.last_active).as_secs(),
+                            eligible,
+                        }
+                    })
+                    .collect()
+            };
+
+            let outcome =
+                governor_state
+                    .borrow_mut()
+                    .evaluate(now, limit, Some(measured), &snapshots);
+
+            if !outcome.suspend.is_empty() {
+                let suspend = suspend_slot
+                    .upgrade()
+                    .and_then(|slot| slot.borrow().clone());
+
+                if let Some(suspend) = suspend {
+                    for id in outcome.suspend {
+                        suspend(id);
+                    }
+                }
+            }
+
+            if outcome.recheck_soon && !recheck_pending.replace(true) {
+                let tick_slot = tick_slot.clone();
+                let recheck_pending = recheck_pending.clone();
+
+                gtk::glib::timeout_add_local_once(
+                    crate::browser::governor::RECHECK_DELAY,
+                    move || {
+                        recheck_pending.set(false);
+
+                        if let Some(tick) = tick_slot.borrow().clone() {
+                            tick(None);
+                        }
+                    },
+                );
+            }
+        })
+    };
+
+    *governor_tick_slot.borrow_mut() = Some(run_governor.clone());
+
+    // Tab maintenance: one window-owned timer runs the time-based inactive
+    // unload and the memory governor. Both policies stay distinguishable:
+    // the first uses idle minutes, the second measured memory against the
+    // configured soft budget. The timer ends when the window's tabs are gone.
     {
         let tabs = Rc::downgrade(&tabs);
         let state = state.clone();
         let active_id = active_id.clone();
         let suspend_slot = Rc::downgrade(&suspend_slot);
+        let run_governor = run_governor.clone();
 
-        gtk::glib::timeout_add_seconds_local(30, move || {
-            let Some(tabs) = tabs.upgrade() else {
-                return gtk::glib::ControlFlow::Break;
-            };
+        gtk::glib::timeout_add_seconds_local(
+            u32::try_from(crate::browser::governor::SAMPLE_INTERVAL.as_secs())
+                .expect("sample interval fits u32"),
+            move || {
+                let Some(tabs) = tabs.upgrade() else {
+                    return gtk::glib::ControlFlow::Break;
+                };
 
-            let Some(minutes) = state
-                .settings
-                .borrow()
-                .auto_unload_tabs_minutes
-                .filter(|minutes| *minutes > 0)
-            else {
-                return gtk::glib::ControlFlow::Continue;
-            };
+                if let Some(minutes) = state
+                    .settings
+                    .borrow()
+                    .auto_unload_tabs_minutes
+                    .filter(|minutes| *minutes > 0)
+                {
+                    let now = std::time::Instant::now();
+                    let dialog_open = crate::browser::dialogs::any_open();
 
-            let now = std::time::Instant::now();
+                    let due: Vec<usize> = {
+                        let tabs_ref = tabs.borrow();
 
-            let due: Vec<usize> = {
-                let tabs_ref = tabs.borrow();
+                        tabs_ref
+                            .iter()
+                            .filter(|tab| {
+                                let playing = tab
+                                    .web_view
+                                    .as_ref()
+                                    .is_some_and(|view| view.is_playing_audio());
+                                let loading =
+                                    tab.web_view.as_ref().is_some_and(|view| view.is_loading());
 
-                tabs_ref
-                    .iter()
-                    .filter(|tab| {
-                        let playing = tab
-                            .web_view
-                            .as_ref()
-                            .is_some_and(|view| view.is_playing_audio());
+                                let dialog_blocked = crate::browser::tabs::dialog_blocks_suspension(
+                                    tab.pending_dialog > 0,
+                                    dialog_open,
+                                );
 
-                        crate::browser::tabs::auto_unload_due(
-                            now.duration_since(tab.last_active).as_secs(),
-                            Some(minutes),
-                            tab.id == active_id.get(),
-                            tab.is_suspended,
-                            playing,
-                        )
-                    })
-                    .map(|tab| tab.id)
-                    .collect()
-            };
+                                crate::browser::tabs::auto_unload_due(
+                                    now.duration_since(tab.last_active).as_secs(),
+                                    Some(minutes),
+                                    tab.id == active_id.get(),
+                                    tab.is_suspended,
+                                    playing,
+                                    loading,
+                                    dialog_blocked,
+                                )
+                            })
+                            .map(|tab| tab.id)
+                            .collect()
+                    };
 
-            let suspend = suspend_slot
-                .upgrade()
-                .and_then(|slot| slot.borrow().clone());
+                    let suspend = suspend_slot
+                        .upgrade()
+                        .and_then(|slot| slot.borrow().clone());
 
-            if let Some(suspend) = suspend {
-                for id in due {
-                    suspend(id);
+                    if let Some(suspend) = suspend {
+                        for id in due {
+                            suspend(id);
+                        }
+                    }
                 }
-            }
 
-            gtk::glib::ControlFlow::Continue
-        });
+                run_governor(None);
+
+                gtk::glib::ControlFlow::Continue
+            },
+        );
     }
 
     let window_weak = window.downgrade();
@@ -3233,13 +3496,14 @@ fn build_browser_window(
         let window_clear = window_clear.clone();
         let tab_rows = tab_rows.clone();
         let on_tool = on_tool.clone();
-        let zoom_level = zoom_level.clone();
         let show_picker = show_picker.clone();
         #[cfg(target_os = "linux")]
         let window_permissions = window_permissions.clone();
         let on_private = open_private_toggle.clone();
         let suspend_tab = Rc::downgrade(&suspend_slot);
         let free_memory = Rc::downgrade(&free_memory);
+        let tabs_weak = Rc::downgrade(&tabs);
+        let active_id_weak = Rc::downgrade(&active_id);
 
         Rc::new(move || {
             // Rebuilding pages drops the toggles the picker may point at.
@@ -3319,8 +3583,32 @@ fn build_browser_window(
 
                 let local_suspend_tab: Rc<dyn Fn(usize)> = {
                     let suspend_tab = suspend_tab.clone();
+                    let tabs_weak = tabs_weak.clone();
+                    let active_id_weak = active_id_weak.clone();
 
                     Rc::new(move |id| {
+                        let Some(tabs) = tabs_weak.upgrade() else {
+                            return;
+                        };
+                        let Some(active_id) = active_id_weak.upgrade() else {
+                            return;
+                        };
+                        let eligible = {
+                            let tabs_ref = tabs.borrow();
+
+                            tabs_ref.iter().find(|tab| tab.id == id).is_some_and(|tab| {
+                                tab_suspend_eligible(
+                                    tab,
+                                    active_id.get(),
+                                    crate::browser::dialogs::any_open(),
+                                )
+                            })
+                        };
+
+                        if !eligible {
+                            return;
+                        }
+
                         let suspend = suspend_tab.upgrade().and_then(|slot| slot.borrow().clone());
 
                         if let Some(suspend) = suspend {
@@ -3378,7 +3666,6 @@ fn build_browser_window(
                             on_suspend_tab: local_suspend_tab.clone(),
                             on_free_memory: local_free_memory.clone(),
                             on_tool: on_tool.clone(),
-                            zoom_level: zoom_level.clone(),
                             show_picker: show_picker.clone(),
                         },
                         state.clone(),
@@ -3746,7 +4033,16 @@ fn build_browser_window(
         tabs: tabs.clone(),
         new_tab: new_tab.clone(),
         close_tab: close_tab.clone(),
+        select_tab: select_tab.clone(),
         navigate_tab: navigate_tab.clone(),
+        set_memory_limit_mb: {
+            let state = state.clone();
+
+            Rc::new(move |limit| {
+                let _ = state.set_global_memory_limit_mb(limit);
+            })
+        },
+        governor_tick: run_governor.clone(),
         close_window: {
             let window = window.clone();
 
@@ -3780,6 +4076,16 @@ fn build_browser_window(
 
             move || window.close()
         }),
+        set_default_zoom: {
+            let state = state.clone();
+
+            Rc::new(move |zoom| {
+                let _ = state.set_default_zoom(zoom);
+            })
+        },
+        zoom_in: zoom_in.clone(),
+        zoom_out: zoom_out.clone(),
+        zoom_reset: zoom_reset.clone(),
         app: app.clone(),
     });
 
@@ -3823,6 +4129,7 @@ fn build_browser_window(
 mod tests {
     use super::{
         adjusted_zoom_level, combined_navigation_state, page_action_target, use_webkit_back,
+        zoom_for_action, zoom_wheel_target,
     };
 
     #[test]
@@ -3903,8 +4210,62 @@ mod tests {
         assert!((adjusted_zoom_level(1.0, 0.1) - 1.1).abs() < 1e-9);
         assert!((adjusted_zoom_level(1.0, -0.1) - 0.9).abs() < 1e-9);
         assert_eq!(adjusted_zoom_level(3.5, 0.1), 3.6);
-        assert_eq!(adjusted_zoom_level(3.5, 0.0), 1.0);
         assert_eq!(adjusted_zoom_level(5.0, 0.1), 5.0);
         assert_eq!(adjusted_zoom_level(0.25, -0.1), 0.25);
+    }
+
+    #[test]
+    fn reset_restores_the_configured_default_zoom_not_a_fixed_value() {
+        // Ctrl+0 and the menu's Reset button use a zero delta.
+        assert_eq!(zoom_for_action(1.5, 0.0, 1.25), 1.25);
+        assert_eq!(zoom_for_action(1.5, 0.0, 1.0), 1.0);
+        assert_eq!(zoom_for_action(2.0, 0.0, 0.75), 0.75);
+
+        // Steps still work from any current level, independent of the
+        // configured default.
+        assert!((zoom_for_action(1.0, 0.1, 1.25) - 1.1).abs() < 1e-9);
+        assert!((zoom_for_action(1.0, -0.1, 1.25) - 0.9).abs() < 1e-9);
+        assert_eq!(zoom_for_action(5.0, 0.1, 1.25), 5.0);
+        assert_eq!(zoom_for_action(0.25, -0.1, 1.25), 0.25);
+    }
+
+    #[test]
+    fn internal_pages_are_never_zoom_targets() {
+        for uri in [
+            "axys://tools",
+            "axys://settings",
+            "axys://newtab",
+            "axys://",
+        ] {
+            assert!(!page_action_target(true, Some(uri)), "{uri}");
+        }
+
+        // Hidden background views are rejected as well.
+        assert!(!page_action_target(false, Some("https://example.com/")));
+    }
+
+    #[test]
+    fn ctrl_wheel_only_zooms_the_active_web_tab() {
+        assert!(zoom_wheel_target(true, true, Some("https://example.com/")));
+        assert!(zoom_wheel_target(true, true, Some("file:///tmp/page.html")));
+
+        // A background tab must not zoom, even if its view still reports a
+        // web URI.
+        assert!(!zoom_wheel_target(
+            false,
+            true,
+            Some("https://example.com/")
+        ));
+        // A hidden/unmapped view and native internal pages with their hidden
+        // web view must never be zoomed by a wheel event.
+        assert!(!zoom_wheel_target(
+            true,
+            false,
+            Some("https://example.com/")
+        ));
+        for uri in ["axys://tools", "axys://settings", "axys://newtab"] {
+            assert!(!zoom_wheel_target(true, true, Some(uri)), "{uri}");
+        }
+        assert!(!zoom_wheel_target(true, true, None));
     }
 }

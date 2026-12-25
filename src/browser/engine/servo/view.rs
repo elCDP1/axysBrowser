@@ -318,6 +318,32 @@ impl View {
         });
     }
 
+    /// Reads the page's `devicePixelRatio`: page zoom is part of that value,
+    /// so a smoke test can prove real content scaling. Returns 0.0 when
+    /// script cannot be evaluated.
+    pub fn device_pixel_ratio(&self, done: impl FnOnce(f64) + 'static) {
+        let Some(webview) = self.inner.webview() else {
+            done(0.0);
+
+            return;
+        };
+
+        type Sink = Rc<RefCell<Option<Box<dyn FnOnce(f64)>>>>;
+
+        let pending: Sink = Rc::new(RefCell::new(Some(Box::new(done))));
+
+        webview.evaluate_javascript("String(window.devicePixelRatio || 1)", move |result| {
+            let ratio = match result {
+                Ok(JSValue::String(text)) => text.parse::<f64>().unwrap_or(0.0),
+                _ => 0.0,
+            };
+
+            if let Some(done) = pending.borrow_mut().take() {
+                done(ratio);
+            }
+        });
+    }
+
     /// Scrolls the page to a position in CSS pixels.
     pub fn scroll_to(&self, x: f64, y: f64) {
         if let Some(webview) = self.inner.webview() {
@@ -1075,6 +1101,10 @@ impl ViewInner {
         };
         let ok_index = (buttons.len() - 1) as i32;
 
+        // Engine prompts have no tab id, so the process-wide guard keeps the
+        // governor from suspending any tab while this modal dialog is open.
+        let dialog_guard = crate::browser::dialogs::DialogGuard::new();
+
         let alert = gtk::AlertDialog::builder()
             .modal(true)
             .message(&message)
@@ -1084,6 +1114,8 @@ impl ViewInner {
             .build();
 
         alert.choose(Some(&parent), None::<&gio::Cancellable>, move |result| {
+            let _guard = dialog_guard;
+
             if is_confirm && !matches!(result, Ok(index) if index == ok_index) {
                 dialog.dismiss();
             } else {

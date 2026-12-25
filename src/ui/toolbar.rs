@@ -821,6 +821,12 @@ impl Toolbar {
         (self.bookmark_refresh)();
     }
 
+    /// Updates the hamburger menu's zoom percentage after a zoom change made
+    /// by a shortcut, Ctrl+wheel or the menu itself.
+    pub fn refresh_zoom(&self) {
+        self.menu_panel.refresh_zoom();
+    }
+
     pub fn set_loading(&self, loading: bool) {
         if loading {
             self.reload_stack.set_visible_child_name("loading");

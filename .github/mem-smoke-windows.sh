@@ -30,7 +30,7 @@ root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
 version=$(sed -n 's/^version *= *"\([^"]*\)".*/\1/p' "$root/Cargo.toml" | head -1)
 
 # Same layout the packager stages, so the two steps need not share a path.
-dir=${CARGO_TARGET_DIR:-$root/target}/dist/axysbrowser-$version-x86_64-windows
+dir=${AXYS_STAGE_DIR:-${CARGO_TARGET_DIR:-$root/target}/package/stage/axysbrowser-$version-x86_64-windows}
 exe=$dir/axysbrowser.exe
 
 if [ ! -f "$exe" ]; then
@@ -43,6 +43,14 @@ LOG=$WORK/browser.log
 SERVER_LOG=$WORK/server.log
 SERVER_PID=""
 BROWSER_PID=""
+
+# Isolated profile so the smoke never touches real user data.
+config_home=$(cygpath -m "$WORK/config")
+data_home=$(cygpath -m "$WORK/data")
+cache_home=$(cygpath -m "$WORK/cache")
+export XDG_CONFIG_HOME="$config_home"
+export XDG_DATA_HOME="$data_home"
+export XDG_CACHE_HOME="$cache_home"
 
 # Both programs started here are native ones, which the MSYS `kill` builtin
 # does not end. `taskkill /T` takes Servo's child processes with the browser,
@@ -172,6 +180,7 @@ def fields(line):
 cycles = [fields(l) for l in lines if "MEM_SMOKE_CYCLE" in l]
 last = [fields(l) for l in lines if "MEM_SMOKE_LASTTAB" in l]
 window = [fields(l) for l in lines if "MEM_SMOKE_WINDOW" in l]
+governor = [fields(l) for l in lines if "MEM_SMOKE_GOVERNOR" in l]
 problems = [l.strip() for l in lines if "MEM_SMOKE_ERROR" in l]
 
 if len(cycles) < 3:
@@ -259,6 +268,15 @@ else:
             "were never freed after closing the window (reference cycle)"
         )
     print(f"window close: {w['views_freed']}/{w['tracked']} WebViews freed")
+
+if len(governor) != 1:
+    problems.append("governor phase did not report")
+else:
+    g = governor[0]
+    for key in ("oldest_suspended", "active_untouched", "cooldown_hold", "disabled_hold"):
+        if g.get(key) != 1:
+            problems.append(f"governor: {key} is {g.get(key)!r}, expected 1")
+    print("governor: memory-pressure suspension, active exclusion, cooldown and Off verified")
 
 if problems:
     print("MEM SMOKE FAILED")

@@ -8,7 +8,7 @@
 A lightweight, privacy-focused web browser for Linux and Windows, written in
 Rust with GTK4 — WebKitGTK 6 on Linux, Servo on Windows.
 
-> Status: `1.3.0`. Linux (GTK4 + WebKitGTK 6) is the reference platform on
+> Status: `1.3.1`. Linux (GTK4 + WebKitGTK 6) is the reference platform on
 > `main`; the Windows port, the same GTK4 interface on Servo, lives on the
 > `windows` branch.
 
@@ -29,8 +29,9 @@ Rust with GTK4 — WebKitGTK 6 on Linux, Servo on Windows.
 
 - Tabs, bookmarks bar, history (with age-based cleanup), downloads manager
 - Tools page: bookmarks manager (`axys://bookmarks`), resources overview
-  (`axys://resources`: open tabs + browser memory), zoom controls and
-  "open downloads folder"
+  (`axys://resources`: open tabs + browser memory), a keyboard-shortcut
+  reference and "open downloads folder". Zoom is not a Tools control: it lives
+  in the menu and applies only to real web pages.
 - Chromium-style three-dot menu: grouped entries with their shortcuts, a zoom
   row (− / 100% / + / full screen, stays open while you adjust), Print…,
   Find…, Save page as… (MHTML), Bookmark this page and Clear browsing data…;
@@ -65,13 +66,27 @@ Rust with GTK4 — WebKitGTK 6 on Linux, Servo on Windows.
 - Tab unloading: inactive tabs can be suspended, dropping their engine view and
   showing a themed "Tab suspended. Click to reload." placeholder; clicking it
   recreates the view and restores the URL, title, zoom level, page scroll
-  position and back/forward history. The active tab and tabs playing audio are
-  never unloaded. Configure
+  position and back/forward history. JavaScript runtime state, unsaved forms
+  and arbitrary SPA state are not preserved. The active tab and tabs playing
+  audio are never unloaded. Configure
   automatic unloading in Settings (Off / 5 / 15 / 30 / 60 minutes, default 15),
   or suspend one tab or all inactive tabs from `axys://resources` (Suspend /
   Free memory now).
-- Settings also store a global memory limit (Off / 512 / 1024 / 2048 / 4096
-  MiB) for the memory tools; it is not enforced yet.
+- Global memory governor: Settings → Memory limit (Off / 512 / 1024 / 2048 /
+  4096 MiB) is a **soft browser budget**, not an OS-enforced cap. When the
+  measured browser memory (PSS on Linux, private commit on Windows) stays above
+  the budget, the governor suspends eligible background tabs in
+  least-recently-active order until memory recovers below 90 % of the budget.
+  It never suspends the active tab, a loaded page that is loading or navigating,
+  a tab playing audio, a tab with an open browser dialog, or a tab the
+  lifecycle rules already protect, and a cooldown plus hysteresis prevent
+  suspend/reactivate loops. Off disables memory-pressure suspension.
+- Per-tab page zoom on web content only (100% on a fresh profile): Ctrl+wheel,
+  the menu's Zoom row (− / 100% / + and Reset) and Ctrl++ / Ctrl+- / Ctrl+0.
+  Ctrl+0 and Reset restore Settings → Default page zoom (75, 90, 100, 110, 125,
+  150, 175 or 200%); new tabs start at that value, already open tabs keep
+  their own zoom, suspended tabs restore it, and native `axys://` pages are
+  never zoomed.
 - Tracking prevention (WebKit ITP) and cookie policy settings
 - Search engines: Brave (default), DuckDuckGo, Google, Bing, Yahoo, Startpage, Ecosia, Qwant
 - Find in page (Ctrl+F), reopen closed tab (Ctrl+Shift+T)
@@ -93,7 +108,10 @@ cannot provide yet is missing there rather than faked:
 - Site permission requests (notifications, camera, mic, location) are denied,
   and popups are closed instead of opened.
 - Privacy windows are not isolated, and there is no tracking prevention or
-  cookie policy: the backend has one profile and no policy API.
+  cookie policy: the backend has one profile and no policy API. Settings
+  hides those controls (tracking prevention, cookies, developer tools,
+  hardware acceleration and clipboard reads) on Windows instead of showing
+  switches that cannot do anything.
 
 ## Build
 
@@ -119,27 +137,38 @@ For daily use (so `axysbrowser <url>` resolves), install the binary into
 cargo install --path .
 ```
 
-Links from other apps open in axysBrowser once it is set as the default
-browser (URLs arrive through `HANDLES_OPEN`, including `xdg-open` and
-`axysbrowser https://example.com`):
+For a per-user desktop installation, use the release archive
+`axysbrowser-<version>-x86_64-linux.tar.gz` (the raw
+`axysbrowser-<version>-x86_64-linux` executable is also published for Linux
+package maintainers). The archive contains the executable, desktop entry
+template, icons, README and installer/uninstaller; it requires GTK 4.10+ and
+WebKitGTK 6.0 (2.52+) runtime libraries and is not a self-contained AppImage:
 
 ```sh
-# install the .desktop entry locally
-desktop-file-install --dir="$HOME/.local/share/applications" assets/axysbrowser.desktop
-update-desktop-database "$HOME/.local/share/applications"
-
-# install the icon so launchers and docks show it (PNG for docks that
-# cannot use the scalable SVG, e.g. WSLg's X11 taskbar integration)
-install -Dm644 assets/icons/hicolor/scalable/apps/axysbrowser.svg \
-  "$HOME/.local/share/icons/hicolor/scalable/apps/axysbrowser.svg"
-for size in 48 128 256; do
-  install -Dm644 "assets/icons/hicolor/${size}x${size}/apps/axysbrowser.png" \
-    "$HOME/.local/share/icons/hicolor/${size}x${size}/apps/axysbrowser.png"
-done
-gtk-update-icon-cache -f -t "$HOME/.local/share/icons/hicolor" 2>/dev/null || true
-
-xdg-settings set default-web-browser axysbrowser.desktop
+tar -xzf axysbrowser-1.3.1-x86_64-linux.tar.gz
+cd axysbrowser-1.3.1-x86_64-linux
+./install.sh
 ```
+
+The installer needs no root access. It installs the binary under
+`~/.local/opt/axysbrowser/1.3.1/`, the desktop entry
+`com.axys.axysbrowser.desktop` (matching the application ID) under
+`${XDG_DATA_HOME:-$HOME/.local/share}/applications/`, and the hicolor icons.
+It refreshes the desktop database and icon cache when those tools exist, keeps
+`~/.config/axysbrowser`, `~/.local/share/axysbrowser` and
+`~/.cache/axysbrowser*` untouched, and does **not** change the existing default
+browser or edit `mimeapps.list` silently. AXYS is registered as a browser
+candidate for `http`, `https` and HTML files. Choose it explicitly through
+your desktop's Default Applications settings, or run `./install.sh
+--set-default` (or `xdg-settings set default-web-browser
+com.axys.axysbrowser.desktop`). URLs arrive through `HANDLES_OPEN`, including
+`xdg-open`, a desktop entry launch and `axysbrowser https://example.com`.
+
+Uninstall with `~/.local/opt/axysbrowser/1.3.1/uninstall.sh` (or `./uninstall.sh`
+from the extracted archive). It removes only the installed AXYS version
+directory, desktop entry and icons, preserving user data. The source
+`assets/com.axys.axysbrowser.desktop.in` template and existing
+`assets/axysbrowser.desktop` (for development) remain in the repository.
 
 ### Windows
 
@@ -154,10 +183,29 @@ cargo build --release --locked --target x86_64-pc-windows-msvc
 .github/package-windows.sh --gtk /c/gtk      # Git Bash, after the build
 ```
 
-That script stages the executable, the GTK runtime, the gdk-pixbuf loaders, the
-compiled GLib schemas, the Adwaita icon theme and Servo's ANGLE libraries
-(`libEGL.dll`, `libGLESv2.dll`), and refuses to keep the payload unless the
-staged executable starts and opens a responsive window.
+That script stages the executable, the GTK runtime, GLib's `gdbus.exe` session
+bus (so a second launch forwards its URL to the running window), the gdk-pixbuf
+loaders, the compiled GLib schemas, the Adwaita icon theme and Servo's ANGLE
+libraries (`libEGL.dll`, `libGLESv2.dll`), and refuses to keep the payload unless the
+staged executable starts and opens a responsive window. It also compiles
+`axysbrowser-<version>-x86_64-windows-setup.exe` from that same verified staging
+directory with Inno Setup 6.7.4 (`--iscc FILE` to pick `ISCC.exe`, or
+`--no-installer` for a ZIP-only build).
+
+The setup is per-user (default `%LOCALAPPDATA%\Programs\axysBrowser`) and
+offers a Start Menu shortcut and an optional Desktop shortcut. It registers
+axysBrowser as a candidate browser under Windows' documented Default Programs
+model (`RegisteredApplications`, `Capabilities`, application-specific ProgIDs
+for `http`/`https`/`.htm`/`.html`); it does not write `UserChoice`. The final
+wizard page offers an unchecked option to open Windows Default Apps settings,
+where the user chooses whether axysBrowser becomes the default (Windows 11
+uses `ms-settings:defaultapps?registeredAppUser=axysBrowser`; older Windows
+builds open the generic `ms-settings:defaultapps` page), plus a checked
+option to launch axysBrowser when Setup finishes. Upgrades keep the user's
+current default choice. Uninstalling removes only AXYS files, shortcuts and
+registry entries and keeps `%APPDATA%\axysbrowser` and
+`%LOCALAPPDATA%\axysbrowser`. The portable ZIP stays available alongside the
+installer.
 
 ## Keyboard shortcuts
 
@@ -237,15 +285,25 @@ xvfb-run -a bash .github/mhtml-smoke.sh  # export a page to MHTML and inspect it
 xvfb-run -a bash .github/history-smoke.sh # a visit reaches history.toml on exit
 xvfb-run -a bash .github/suspend-smoke.sh # suspend/reactivate restores URL, history, zoom and scroll
 xvfb-run -a bash .github/gesture-smoke.sh # right-drag Back/Forward/Reload/Close tab and native context menu
+xvfb-run -a bash .github/desktop-smoke.sh # desktop-file-validate, user install/uninstall, local URL
+xvfb-run -a bash .github/memory-measure.sh # idle process-tree PSS (median/min/max) for one window
 ```
 
 On Windows the same formatting, check, Clippy and test commands run against the
-Servo backend (`--target x86_64-pc-windows-msvc`), followed by two steps that
-judge the artifact rather than the tree: `.github/package-windows.sh` builds the
-zip and requires the staged exe to open, and `.github/mem-smoke-windows.sh`
-drives the packaged build's `AXYS_MEM_SMOKE` against a local page, failing
-unless every tab rendered it, closing the tabs gives back most of the private
-commit their pages added, and the process then ended on its own.
+Servo backend (`--target x86_64-pc-windows-msvc`), followed by steps that judge
+the artifact rather than the tree: `.github/package-windows.sh` builds the zip
+and setup EXE and requires the staged exe to open, `.github/installer-smoke-windows.ps1`
+installs the setup per-user into a temporary directory, checks the payload and
+Default Programs registration, proves a cold launch and a launch while already
+running load real URLs, opens the app-specific
+`ms-settings:defaultapps?registeredAppUser=axysBrowser` route on Windows 11
+(or generic `ms-settings:defaultapps` on older builds), upgrades without
+changing `UserChoice`, then uninstalls and checks that only AXYS files, shortcuts
+and registry entries are removed and the profile survives, and
+`.github/mem-smoke-windows.sh` drives the packaged build's `AXYS_MEM_SMOKE`
+against a local page, failing unless every tab rendered it, closing the tabs
+gives back most of the private commit their pages added, and the process then
+ended on its own.
 `.github/rest-smoke-windows.sh` runs the same `AXYS_REST_SMOKE` ladder as
 Linux (idle, then 1 / 5 / 10 / 20 tabs of `axys://resources`) on the packaged
 exe and judges each rung's private commit against bounds measured on that
@@ -262,10 +320,19 @@ drives the packaged exe with native mouse input (`SetCursorPos` +
 
 CI runs formatting, build, tests and Clippy on stable and on the declared
 Rust 1.92 MSRV, plus ShellCheck and actionlint; on `windows` it also runs the
-MSVC job above, which packages the zip and passes that load smoke. A tag release
-calls that same workflow through `workflow_call`; publishing waits for it and for
-a check that the tag, `Cargo.toml` and this README agree. The uploaded binary gets a
-SHA-256 sidecar that is verified before it is attached to the release.
+MSVC job above, which installs the pinned Inno Setup 6.7.4 (SHA-256 and
+publisher signature checked by `.github/install-inno.ps1`), packages the ZIP and
+setup EXE, passes the packaged smokes and runs the installer smoke. A tag on
+`main` calls that same workflow through `workflow_call`, then builds the Linux
+binary and the `axysbrowser-<version>-x86_64-linux.tar.gz` per-user desktop
+archive with SHA-256 sidecars and a documented runtime dependency list, and
+checks out the exact Windows commit pinned in `.github/windows-release-sha` on
+the tagged commit. The workflow verifies that the pinned commit exists in the `windows`
+branch history and that both branches carry the tag version; any mismatch fails
+before publishing. The Windows job repeats the MSVC checks, builds the setup EXE
+and portable ZIP, records the pinned Windows commit SHA and SHA-256 checksums in
+a build info file, and attaches all of them to the release. Nothing is published
+without a tag.
 
 `gui-smoke.sh` opens a local page and passes only when a WebKit web process
 exists and the page's own JavaScript reached the local server, so a broken

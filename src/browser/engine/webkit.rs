@@ -1389,6 +1389,10 @@ impl BrowserEngine {
             return;
         }
 
+        // Engine prompts have no tab id, so the process-wide guard keeps the
+        // governor from suspending any tab while this modal question is open.
+        let dialog_guard = crate::browser::dialogs::DialogGuard::new();
+
         let dialog = gtk::AlertDialog::builder()
             .modal(true)
             .message(rust_i18n::t!("external.title").to_string())
@@ -1405,6 +1409,8 @@ impl BrowserEngine {
             Some(&parent),
             None::<&gtk::gio::Cancellable>,
             move |result| {
+                let _guard = dialog_guard;
+
                 busy.set(false);
 
                 if matches!(result, Ok(1)) {
@@ -1481,6 +1487,8 @@ impl BrowserEngine {
         origin: String,
         permissions: PermissionManager,
     ) {
+        let dialog_guard = crate::browser::dialogs::DialogGuard::new();
+
         let dialog = gtk::Window::builder()
             .modal(true)
             .title(rust_i18n::t!("permission.title").as_ref())
@@ -1681,6 +1689,8 @@ impl BrowserEngine {
                     view.disconnect(id);
                 }
 
+                let _keep_guard = &dialog_guard;
+
                 gtk::glib::Propagation::Proceed
             });
         }
@@ -1834,6 +1844,8 @@ impl BrowserEngine {
                         return true;
                     };
 
+                    let dialog_guard = crate::browser::dialogs::DialogGuard::new();
+
                     let host = view
                         .uri()
                         .and_then(|uri| gtk::glib::Uri::parse(&uri, gtk::glib::UriFlags::NONE).ok())
@@ -1866,6 +1878,8 @@ impl BrowserEngine {
                         Some(&parent),
                         None::<&gtk::gio::Cancellable>,
                         move |result| {
+                            let _guard = dialog_guard;
+
                             if is_confirm {
                                 dialog.confirm_set_confirmed(
                                     matches!(result, Ok(index) if index == ok_index),

@@ -171,6 +171,8 @@ pub struct MenuPanel {
     zoom_level: Rc<dyn Fn() -> Option<f64>>,
     /// Rows that only make sense on web content (see `PAGE_SCOPED_ACTIONS`).
     page_rows: RefCell<Vec<Button>>,
+    /// Zoom controls are page-scoped too: hidden on native `axys://` pages.
+    zoom_row: RefCell<Option<Box>>,
     page_available: Rc<dyn Fn() -> bool>,
     on_close: Rc<dyn Fn()>,
     private_mode: bool,
@@ -215,6 +217,7 @@ impl MenuPanel {
             zoom_label: Label::new(Some(&format_zoom(None))),
             zoom_level,
             page_rows: RefCell::new(Vec::new()),
+            zoom_row: RefCell::new(None),
             page_available,
             on_close,
             private_mode,
@@ -269,7 +272,8 @@ impl MenuPanel {
         self.container.is_visible()
     }
 
-    fn refresh_zoom(&self) {
+    /// Updates the "100%" readout from the page the zoom controls act on.
+    pub fn refresh_zoom(&self) {
         self.zoom_label.set_text(&format_zoom((self.zoom_level)()));
     }
 
@@ -279,6 +283,10 @@ impl MenuPanel {
 
         for row in self.page_rows.borrow().iter() {
             row.set_sensitive(enabled);
+        }
+
+        if let Some(row) = self.zoom_row.borrow().as_ref() {
+            row.set_visible(enabled);
         }
     }
 
@@ -291,6 +299,7 @@ impl MenuPanel {
         }
 
         self.page_rows.borrow_mut().clear();
+        *self.zoom_row.borrow_mut() = None;
 
         let entries = menu_entries(self.private_mode);
         let (scrolling, pinned) = split_footer(&entries);
@@ -305,7 +314,12 @@ impl MenuPanel {
 
                         list.append(&separator);
                     }
-                    Entry::Zoom => list.append(&self.build_zoom_row()),
+                    Entry::Zoom => {
+                        let row = self.build_zoom_row();
+
+                        *self.zoom_row.borrow_mut() = Some(row.clone());
+                        list.append(&row);
+                    }
                     Entry::Item(label_key, action, shortcut) => {
                         list.append(&self.build_item_row(label_key, action, shortcut));
                     }

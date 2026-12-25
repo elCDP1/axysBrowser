@@ -120,6 +120,27 @@ fn default_auto_unload_minutes() -> Option<u64> {
     Some(15)
 }
 
+/// The supported default page zoom factors. 1.0 (100%) is the default.
+pub const ZOOM_LEVELS: [f64; 8] = [0.75, 0.9, 1.0, 1.1, 1.25, 1.5, 1.75, 2.0];
+
+fn default_zoom() -> f64 {
+    1.0
+}
+
+/// Returns the supported factor matching `zoom`, or `None`.
+fn supported_zoom(zoom: f64) -> Option<f64> {
+    ZOOM_LEVELS
+        .iter()
+        .copied()
+        .find(|level| (*level - zoom).abs() < 0.001)
+}
+
+/// Normalizes a persisted zoom level to a supported factor.
+/// Invalid, non-finite or out-of-range values fall back to 100%.
+fn normalize_zoom(zoom: f64) -> f64 {
+    supported_zoom(zoom).unwrap_or_else(default_zoom)
+}
+
 type LanguageListener = Weak<dyn Fn()>;
 type LanguageListeners = Rc<RefCell<Vec<LanguageListener>>>;
 type SettingsListener = Weak<dyn Fn()>;
@@ -206,7 +227,7 @@ fn set_gtk_color_scheme(gtk_settings: &GtkSettings, dark: bool) {
 /// fires with success once the asynchronous wipe finishes.
 pub type ClearBrowsingData = Rc<dyn Fn(Rc<dyn Fn(bool)>)>;
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct UserSettings {
     #[serde(default = "default_true")]
     pub dark_mode: bool,
@@ -244,10 +265,16 @@ pub struct UserSettings {
     #[serde(default = "default_auto_unload_minutes")]
     pub auto_unload_tabs_minutes: Option<u64>,
 
-    /// Global memory budget in MiB (`None` = no limit). Stored for the
-    /// resources tooling; it is not enforced yet.
+    /// Global soft memory budget in MiB (`None` = no limit), enforced by the
+    /// memory governor (`browser::governor`) through background-tab
+    /// suspension; see `ui::window` for the window-owned sampling loop.
     #[serde(default)]
     pub global_memory_limit_mb: Option<usize>,
+
+    /// Default web page zoom (1.0 = 100%). Applied to new web pages and
+    /// restored by Zoom Reset. Native `axys://` pages are never zoomed.
+    #[serde(default = "default_zoom")]
+    pub default_zoom: f64,
 }
 
 impl Default for UserSettings {
@@ -264,6 +291,7 @@ impl Default for UserSettings {
             enable_mouse_gestures: true,
             auto_unload_tabs_minutes: default_auto_unload_minutes(),
             global_memory_limit_mb: None,
+            default_zoom: default_zoom(),
         }
     }
 }
@@ -398,6 +426,10 @@ impl AppState {
         };
 
         settings.language = i18n::normalize_locale(&settings.language).to_string();
+
+        // Old profiles have no `default_zoom` (serde fills 1.0); a corrupt or
+        // hand-edited value is validated here instead of at use time.
+        settings.default_zoom = normalize_zoom(settings.default_zoom);
 
         settings
     }
@@ -640,6 +672,16 @@ impl AppState {
         self.commit_settings(|settings| settings.global_memory_limit_mb = normalized)
     }
 
+    /// Sets the default page zoom. Only supported factors are accepted;
+    /// an unsupported value is rejected and changes nothing.
+    pub fn set_default_zoom(&self, zoom: f64) -> bool {
+        let Some(level) = supported_zoom(zoom) else {
+            return false;
+        };
+
+        self.commit_settings(|settings| settings.default_zoom = level)
+    }
+
     pub fn set_language(&self, language: &str) -> bool {
         let language = i18n::normalize_locale(language);
 
@@ -766,6 +808,7 @@ mod tests {
         assert!(settings.enable_mouse_gestures);
         assert_eq!(settings.auto_unload_tabs_minutes, Some(15));
         assert_eq!(settings.global_memory_limit_mb, None);
+        assert_eq!(settings.default_zoom, 1.0);
     }
 
     #[test]
@@ -786,6 +829,90 @@ mod tests {
         assert!(settings.enable_mouse_gestures);
         assert_eq!(settings.auto_unload_tabs_minutes, Some(15));
         assert_eq!(settings.global_memory_limit_mb, None);
+        assert_eq!(settings.default_zoom, 1.0);
+    }
+
+    #[test]
+    fn zoom_levels_normalize_to_supported_factors_and_default_to_100_percent() {
+        assert_eq!(normalize_zoom(1.0), 1.0);
+        assert_eq!(normalize_zoom(1.25), 1.25);
+        assert_eq!(normalize_zoom(0.5), 1.0);
+        assert_eq!(normalize_zoom(f64::NAN), 1.0);
+        assert_eq!(normalize_zoom(3.0), 1.0);
+        assert_eq!(default_zoom(), 1.0);
+        assert_eq!(ZOOM_LEVELS[2], 1.0);
+    }
+
+    #[test]
+    fn every_supported_zoom_is_accepted_and_other_values_are_rejected() {
+        for level in ZOOM_LEVELS {
+            assert_eq!(supported_zoom(level), Some(level), "{level}");
+        }
+
+        for rejected in [
+            0.0,
+            -1.0,
+            0.5,
+            0.8,
+            0.95,
+            1.15,
+            1.3,
+            2.5,
+            f64::NAN,
+            f64::INFINITY,
+        ] {
+            assert_eq!(supported_zoom(rejected), None, "{rejected}");
+        }
+    }
+
+    #[test]
+    fn old_settings_without_zoom_keep_their_values_and_default_to_100_percent() {
+        let dir =
+            std::env::temp_dir().join(format!("axys-settings-migrate-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("settings.toml");
+
+        std::fs::write(
+            &path,
+            "dark_mode = false\nlanguage = \"es\"\nsearch_engine = \"ddg\"\n",
+        )
+        .unwrap();
+
+        let settings = AppState::load_user_settings_from(&path);
+
+        assert!(!settings.dark_mode);
+        assert_eq!(settings.language, "es");
+        assert_eq!(settings.search_engine, "ddg");
+        assert_eq!(settings.default_zoom, 1.0);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn corrupt_zoom_in_settings_recovers_to_100_percent_and_keeps_other_values() {
+        let dir = std::env::temp_dir().join(format!("axys-settings-zoom-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let path = dir.join("settings.toml");
+
+        for corrupt in ["3.0", "nan", "-2.0", "0.5"] {
+            std::fs::write(
+                &path,
+                format!("dark_mode = false\nlanguage = \"es\"\ndefault_zoom = {corrupt}\n"),
+            )
+            .unwrap();
+
+            let settings = AppState::load_user_settings_from(&path);
+
+            assert_eq!(settings.default_zoom, 1.0, "{corrupt}");
+            assert!(!settings.dark_mode, "{corrupt}");
+            assert_eq!(settings.language, "es", "{corrupt}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

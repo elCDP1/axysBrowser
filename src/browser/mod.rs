@@ -1,7 +1,9 @@
 pub mod address;
 pub mod bookmarks;
+pub mod dialogs;
 pub mod downloads;
 pub mod engine;
+pub mod governor;
 pub mod history;
 /// Remembered per-origin permission decisions.
 ///

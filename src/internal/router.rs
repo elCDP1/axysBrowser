@@ -72,8 +72,6 @@ pub struct PageCallbacks {
     pub on_free_memory: Rc<dyn Fn()>,
     /// Runs a page/system action through the window's `win.*` actions.
     pub on_tool: Rc<dyn Fn(ToolAction)>,
-    /// Zoom level of the active web view, if a page is loaded.
-    pub zoom_level: Rc<dyn Fn() -> Option<f64>>,
     /// Opens the window's floating option picker under a toggle button.
     pub show_picker: ShowPicker,
 }
@@ -99,7 +97,6 @@ pub fn route(
         on_suspend_tab,
         on_free_memory,
         on_tool,
-        zoom_level,
         show_picker,
     } = callbacks;
 
@@ -129,7 +126,6 @@ pub fn route(
                 on_clear_browsing_data,
                 history: history.clone(),
                 on_tool,
-                zoom_level,
             })
             .upcast(),
         ),
